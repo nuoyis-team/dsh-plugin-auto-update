@@ -86,8 +86,7 @@ The panel's **Schedule mode** has two choices and applies immediately:
 
 - **Fixed interval (hours)** — `intervalHours`, six hours by default. The first
   run is `initialDelayMinutes` (one minute by default) after start-up, then each
-  run waits the interval after the previous one finished. You can also drive
-  updates externally (Windows Task Scheduler / cron) instead.
+  run waits the interval after the previous one finished.
 - **Custom crontab (5 fields)** — `minute hour day month weekday` in the host's
   **local time** (parsed in-process; it does not need an OS cron daemon, so it
   works on Windows too), for example `0 4 * * *` (daily 04:00), `0 */6 * * *` (every
@@ -102,9 +101,10 @@ The panel's **Schedule mode** has two choices and applies immediately:
   switchable in the panel). When off, scheduled cycles do not run; **Check now**
   still runs one manual cycle. A crontab **replaces** `intervalHours` while set.
 
-> If you would rather trigger updates from the OS scheduler (crontab or Windows
-> Task Scheduler), turn the master switch off and drive a check yourself; the
-> panel's **Check now** always bypasses the switch for one cycle.
+> The crontab field is executed by a timer inside the DSH host process, which
+> must be running. It is **not** an OS-level crontab / Windows Task Scheduler
+> entry and does not wake DSH. Use **Check now** to run one cycle immediately;
+> it always bypasses the switch.
 
 ### Update policy for `bundle-in-use`
 
