@@ -80,20 +80,28 @@ async function mount(options = {}) {
     ...options.config,
   }
   const calls = []
+  // The installed version the fake manager reports; an install advances it.
+  let installed = "1.0.0"
+  const versionOf = () => installed
   const guarded = (name, work) => (...args) => hmr.runExclusive(async () => {
     calls.push([name, ...args])
     return work(...args)
   })
   const manager = {
     listBundles: guarded("listBundles", async () => [
-      { name: "plug", version: "1.0.0", availability: "profile", installed: true, source: "^1.0.0" },
+      { name: "plug", version: versionOf(), availability: "profile", installed: true, source: "^1.0.0" },
     ]),
     removeBundle: guarded("removeBundle", async () => {
       // The real manager emits this from inside its own transaction, before returning.
       root.emit("plugin-manager/changed", { reason: "remove" })
       return { application: "applied", changed: true }
     }),
-    installBundle: guarded("installBundle", async () => ({ application: "applied", changed: true })),
+    installBundle: guarded("installBundle", async (spec) => {
+      root.emit("plugin-manager/changed", { reason: "install" })
+      const at = spec.lastIndexOf("@")
+      installed = at > 0 ? spec.slice(at + 1) : spec
+      return { application: "applied", changed: true }
+    }),
   }
   const settingsRow = {
     get value() {
@@ -202,66 +210,104 @@ test("a manual check that arrives while a cycle is busy is retried and then runs
   const hmr = fakeHmr()
   let release
   const gate = new Promise((resolve) => { release = resolve })
-  let listCount = 0
-  const world = await mount({
-    hmr,
-    config: { initialDelayMinutes: 1 },
-    fetchImpl: async (url) => {
-      if (String(url).includes("/plug/latest")) return { ok: true, json: async () => ({ version: "1.2.0" }) }
-      return { ok: true, json: async () => ({ version: "1.2.0" }) }
-    },
-  })
+  let gated = false
+  // The updater takes the fetch implementation when it is mounted, so the
+  // slow first lookup has to be part of that implementation (replacing
+  // globalThis.fetch afterwards would never be seen).
+  const slowFetch = async (url, init) => {
+    if (!gated) {
+      gated = true
+      await gate
+    }
+    if (String(url).includes("/plug/latest")) return { ok: true, json: async () => ({ version: "1.2.0" }) }
+    return { ok: true, json: async () => ({ version: "1.2.0" }) }
+  }
+  const world = await mount({ hmr, config: { initialDelayMinutes: 1 }, fetchImpl: slowFetch })
   try {
-    // Start a slow scheduled cycle first by reaching into the listener: a
-    // non-manual edit re-plans; simulate a running cycle through trigger then
-    // a second trigger while the first is still waiting on the registry.
-    const slow = globalThis.fetch
-    globalThis.fetch = async (url, init) => {
-      listCount += 1
-      if (listCount === 1) await gate
-      return slow(url, init)
-    }
-    try {
-      await hmr.runExclusive(async () => {
-        world.values.trigger = 1
-        world.root.emit("loader/volatile-update", [["trigger"]])
-      })
-      await wait(40)
-      world.calls.length = 0
-      await hmr.runExclusive(async () => {
-        world.values.trigger = 2
-        world.root.emit("loader/volatile-update", [["trigger"]])
-      })
-      release()
-      assert.equal(await waitFor(() => world.calls.some((call) => call[0] === "installBundle"), 3000), true)
-      const cycles = (await logEntries(world.logPath)).filter((entry) => entry.kind === "cycle" && entry.manual === true)
-      // The first click ran to completion when the gate opened; the click that
-      // arrived while it was busy was retried and ran as its own manual cycle.
-      assert.equal(cycles.length, 2, "the busy click is retried once it can run")
-    } finally {
-      globalThis.fetch = slow
-    }
+    // First click starts a cycle that waits on the registry.
+    await hmr.runExclusive(async () => {
+      world.values.trigger = 1
+      world.root.emit("loader/volatile-update", [["trigger"]])
+    })
+    await waitFor(() => gated, 1000)
+    assert.equal(gated, true, "the first cycle reached the registry lookup")
+    world.calls.length = 0
+    // Second click arrives while the first cycle is still busy; it is retried.
+    await hmr.runExclusive(async () => {
+      world.values.trigger = 2
+      world.root.emit("loader/volatile-update", [["trigger"]])
+    })
+    release()
+    assert.equal(await waitFor(() => world.calls.some((call) => call[0] === "installBundle"), 3000), true)
+    assert.equal(await waitFor(async () => (await logEntries(world.logPath)).filter((entry) => entry.kind === "cycle" && entry.manual === true).length === 2, 3000), true)
+    const cycles = (await logEntries(world.logPath)).filter((entry) => entry.kind === "cycle" && entry.manual === true)
+    // The first click ran to completion when the gate opened; the click that
+    // arrived while it was busy was retried and ran as its own manual cycle.
+    assert.equal(cycles.length, 2, "the busy click is retried once it can run")
+    assert.equal(cycles[0].decisions[0].action, "updated")
+    assert.equal(cycles[1].decisions[0].action, "current")
   } finally {
     release()
     world.dispose()
   }
 })
 
-test("a plugin-manager change while an HMR transaction runs is escaped, then the cooldown stops a second cycle", async () => {
+test("a plugin-manager change made by someone else never starts our cycle, even inside an HMR transaction", async () => {
+  // Real incident (2026-12-26): the plugin marketplace was updating bundles
+  // while this listener started our own remove/install cycle on every
+  // `plugin-manager/changed`. Both operated on the same profile and the
+  // marketplace's final reinstall silently replaced the version we reported.
+  // The listener is gone: management changes made elsewhere belong to whoever
+  // made them; only the timer and the panel's explicit Check now start work.
+  const hmr = fakeHmr()
+  const world = await mount({ hmr })
+  try {
+    assert.equal((world.listeners.get("plugin-manager/changed") ?? []).length, 0, "no listener on plugin-manager/changed")
+    await hmr.runExclusive(async () => {
+      world.root.emit("plugin-manager/changed", { reason: "install" })
+      world.root.emit("plugin-manager/changed", { reason: "remove" })
+      world.root.emit("plugin-manager/changed", { reason: "bundle" })
+    })
+    await wait(150)
+    assert.deepEqual(world.calls, [], "a foreign management change must not start listBundles/removeBundle/installBundle")
+    const cycles = (await logEntries(world.logPath)).filter((entry) => entry.kind === "cycle")
+    assert.equal(cycles.length, 0)
+    // The panel's explicit check still works in the same instance.
+    await hmr.runExclusive(async () => {
+      world.values.trigger = Date.now()
+      world.root.emit("loader/volatile-update", [["config", "auto-update", "trigger"]])
+    })
+    assert.equal(await waitFor(() => world.calls.some((call) => call[0] === "installBundle")), true)
+    const after = (await logEntries(world.logPath)).filter((entry) => entry.kind === "cycle")
+    assert.equal(after.length, 1)
+    assert.equal(after[0].manual, true)
+    // Our own install emits plugin-manager/changed again from inside its HMR
+    // transaction; it must not start a second cycle either.
+    await wait(150)
+    const later = (await logEntries(world.logPath)).filter((entry) => entry.kind === "cycle")
+    assert.equal(later.length, 1, "our own install's changed event does not re-trigger a cycle")
+    assert.equal(world.calls.filter((call) => call[0] === "removeBundle").length, 1)
+  } finally {
+    world.dispose()
+  }
+})
+
+test("the installed version read-back runs after the install, inside the same HMR-safe call", async () => {
   const hmr = fakeHmr()
   const world = await mount({ hmr })
   try {
     await hmr.runExclusive(async () => {
-      world.root.emit("plugin-manager/changed", { reason: "install" })
+      world.values.trigger = Date.now()
+      world.root.emit("loader/volatile-update", [["config", "auto-update", "trigger"]])
     })
-    assert.equal(await waitFor(() => world.calls.some((call) => call[0] === "installBundle")), true)
-    // Our own install emits changed again from inside its transaction; the
-    // updater's cooldown keeps that from starting another registry lookup.
-    await wait(100)
-    const removals = world.calls.filter((call) => call[0] === "removeBundle")
-    assert.equal(removals.length, 1)
-    const cycles = (await logEntries(world.logPath)).filter((entry) => entry.kind === "cycle")
-    assert.equal(cycles.length, 1)
+    assert.equal(await waitFor(async () => (await logEntries(world.logPath)).some((entry) => entry.kind === "cycle"), 3000), true)
+    const names = world.calls.map((call) => call[0])
+    const installAt = names.indexOf("installBundle")
+    assert.ok(installAt >= 0)
+    assert.equal(names.slice(installAt + 1).includes("listBundles"), true, "the version is read back from the manager after install")
+    const cycle = (await logEntries(world.logPath)).find((entry) => entry.kind === "cycle")
+    assert.equal(cycle.decisions[0].action, "updated")
+    assert.equal(cycle.decisions[0].observedVersion, "1.2.0")
   } finally {
     world.dispose()
   }
@@ -282,12 +328,14 @@ test("a long scheduled wait is clamped and re-armed rather than firing early", a
   }
 })
 
-test("disposing a mounted instance removes its root and settings listeners", async () => {
+test("disposing a mounted instance removes its settings listener", async () => {
   const world = await mount({ config: { initialDelayMinutes: 60 } })
   try {
     // Cordis contexts return a disposer from `on()` and have no `off()`;
-    // cleanup must call that disposer.
-    assert.equal((world.listeners.get("plugin-manager/changed") ?? []).length, 1)
+    // cleanup must call that disposer. There is deliberately no root listener
+    // for plugin-manager/changed any more (it caused concurrent marketplace
+    // and updater installs), so only the settings listener is registered.
+    assert.equal((world.listeners.get("plugin-manager/changed") ?? []).length, 0)
     assert.equal((world.listeners.get("loader/volatile-update") ?? []).length, 1)
     world.dispose()
     assert.equal((world.listeners.get("plugin-manager/changed") ?? []).length, 0)
@@ -313,9 +361,16 @@ test("only the currently mounted instance reacts after an HMR reload", async () 
   }
   try {
     first.dispose()
-    assert.equal((second.listeners.get("plugin-manager/changed") ?? []).length, 1)
+    assert.equal((second.listeners.get("plugin-manager/changed") ?? []).length, 0)
+    assert.equal((second.listeners.get("loader/volatile-update") ?? []).length, 1)
     second.root.emit("plugin-manager/changed", { reason: "install" })
-    assert.equal(await waitFor(() => second.calls.some((call) => call[0] === "listBundles")), true)
+    await wait(120)
+    assert.equal(second.calls.length, 0, "a foreign management change does not start a cycle after a reload either")
+    await hmr.runExclusive(async () => {
+      second.values.trigger = Date.now()
+      second.root.emit("loader/volatile-update", [["config", "auto-update", "trigger"]])
+    })
+    assert.equal(await waitFor(() => second.calls.some((call) => call[0] === "installBundle")), true)
     assert.equal(first.calls.length, 0, "the replaced instance stays silent")
     const cycles = (await waitFor(async () => {
       const entries = await logEntries(second.logPath)

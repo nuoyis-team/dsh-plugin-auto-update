@@ -74,9 +74,38 @@ Plugins → Install → paste the package name:
   and `plugin-manager/changed` run inside an HMR transaction
   (`hmr.runExclusive`); calling the plugin manager from that listener was
   refused (`remove failed: operation-error — HMR transactions cannot be nested`).
-  Listeners, timers and the manual retry now start their work through
-  `hmr.executing.exit`, outside the transaction context. `plugin-manager/changed`
-  stays behind a short cooldown so our own install does not loop.
+  Timers and the manual retry now start their work through `hmr.executing.exit`,
+  outside the transaction context.
+- **No longer re-runs on `plugin-manager/changed` (fixes concurrent installs
+  with the marketplace)**: the old listener force-started a full update cycle on
+  every management change, so while `dshmarket` was updating a package this
+  plugin also called `removeBundle`/`installBundle` on it; the two overwrote each
+  other's versions and the history reported a version that was not on disk. The
+  timer and the panel's **Check now** are now the only entry points; installs,
+  removals and updates done elsewhere belong to whoever made them. The
+  `plugin-manager/changed` listener is gone entirely.
+- **Update results are read back from disk**: after `installBundle` answers
+  `applied`, the updater asks the manager for the installed version again. A
+  mismatch (or no readable version) is recorded as `failed` with
+  `install reported success but … is X on disk, not Y`; it is never written as
+  `updated`. Refusals such as `already-installed` are failures too. Rollback
+  success is verified the same way: a refused rollback or a wrong version read
+  back gives `rolledBack: false` with `rollback failed: …` in the reason.
+  Decisions and history records carry `observedVersion`.
+- **Readable failure reasons**: `operation-error` diagnostics used to keep only
+  the first 200 characters, which were pnpm `Progress:` / `? Verifying …` lines;
+  the real error (`[EPERM] EPERM: operation not permitted, rename '…package.json…'`,
+  `ERR_PNPM_*`, …) was cut off. Error lines are now picked first, progress
+  noise is dropped, and the result is capped at 400 characters.
+- **Save failures keep the host's message**: the panel shows `code`, `message`,
+  namespace and cause (e.g. `settings/rejected: Config field "cron" is not
+  volatile [auto-update]`) instead of only `settings/rejected`. Writes use the
+  official form snapshot's revision as the fence, reload the mirror once and
+  retry on a conflict, and fold the accepted namespace view into the shared
+  mirror. Note: `settings/rejected` is the host's generic wrapper for every
+  non-conflict write exception; the real reason is in its message. When a host
+  sends only the code, the panel says the host refused the write and to check
+  the host log instead of showing a bare `refused`.
 - **Custom crontab + a master switch in the panel**: see "Scheduling: interval or crontab" below.
 - **Force stop and re-enable when a plugin is in use**: see below.
 
@@ -155,6 +184,9 @@ updates actually did, newest first.
   updatable on a dry run)
 - A failed row says it rolled back and carries the reason on hover; a host-half
   update is marked "restart to apply"
+- A record's `observedVersion` is the version actually read back from the manager
+  after the install call; an `updated` row is only written when that equals the
+  target version (see the log section below)
 - **Refresh** reads the list again; **Clear history** asks for a second click
   (the confirmation expires after a few seconds)
 - Only version-relevant actions are stored: `current` (already newest) and
@@ -206,7 +238,7 @@ node test/client.test.mjs   # renderer: slots, remote envelopes, listBundles one
 node test/history-route.test.mjs
 node test/schedule.test.mjs # crontab parsing and schedule planning
 node test/hmr.test.mjs      # HMR transaction context and runExclusive serialization
-node test/apply.test.mjs    # host apply wiring: manual check / manager change / schedule inside HMR
+node test/apply.test.mjs    # host apply wiring: manual check / no manager-change trigger / schedule inside HMR
 ```
 
 

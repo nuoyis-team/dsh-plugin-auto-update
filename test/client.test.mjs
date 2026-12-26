@@ -62,7 +62,7 @@ function load(options = {}) {
   vm.runInContext(SOURCE, context, { filename: "client.js" })
 
   const disposers = []
-  const form = {
+  const form = options.form ?? {
     getSnapshot: () => ({ status: "ready", writable: true, value: { enabled: false } }),
     subscribe: () => () => {},
     set: async () => true,
@@ -81,8 +81,8 @@ function load(options = {}) {
       if (typeof dispose === "function") disposers.push(dispose)
       return () => {}
     },
-    configForms: { get: () => form },
-    remote: { pluginManager: { listBundles: async () => [] } },
+    configForms: { get: () => form, describe: options.mirror },
+    remote: options.remote ?? { pluginManager: { listBundles: async () => [] } },
     slots: {
       inject: (name, register) => {
         register()
@@ -321,9 +321,99 @@ test("the client asks the 0.3 plugin-manager remote for the full bundle list wit
 })
 
 test("the check button writes trigger through the settings remote and only polls after a successful save", async () => {
-  assert.ok(SOURCE.includes("persist(\"trigger\", trigger)"), "trigger is written through the settings remote")
+  assert.ok(SOURCE.includes('persist("trigger", trigger)'), "trigger is written through the settings layer")
   assert.ok(!SOURCE.includes('set("trigger", Date.now())'), "no fire-and-forget trigger write")
   assert.ok(SOURCE.includes("announceCheck()"), "a saved trigger announces the check")
+  assert.ok(SOURCE.includes("persistField(form, ctx.remote, mirror, NAMESPACE, field, value"), "persist uses the form revision, typed remote and shared mirror")
+})
+
+test("a settings refusal keeps the host's real message, not just settings/rejected", async () => {
+  const { module } = load()
+  const { describeWriteError } = module.internals
+  const rejected = describeWriteError(
+    { code: "settings/rejected", message: 'Plugin entry "auto-update" has no volatile fields', ns: "auto-update" },
+    "fallback",
+  )
+  assert.equal(rejected, 'settings/rejected: Plugin entry "auto-update" has no volatile fields')
+  assert.match(describeWriteError({ code: "settings/rejected", message: 'Config field "cron" is not volatile', ns: "auto-update" }), /Config field "cron" is not volatile \[auto-update\]/)
+  assert.match(describeWriteError({ code: "settings/rejected", message: "Configuration plugin is no longer active", ns: "auto-update" }), /Configuration plugin is no longer active/)
+  assert.match(describeWriteError(new Error("socket closed"), "fallback"), /socket closed/)
+  assert.equal(describeWriteError({ code: "settings/rejected" }, "fallback"), "fallback")
+  assert.equal(describeWriteError(undefined, "fallback"), "fallback")
+  // The real shape of the RemoteError as the client sees it: a message plus ns, with the code alongside.
+  assert.match(
+    describeWriteError({ code: "settings/rejected", message: 'Config field "enabled" is not volatile', ns: "auto-update" }, "fallback"),
+    /^settings\/rejected: Config field "enabled" is not volatile \[auto-update\]$/,
+  )
+  // A nested cause is kept when it adds something.
+  const nested = Object.assign(new Error('Config field "cron" is not volatile'), { code: "settings/rejected" })
+  assert.match(describeWriteError({ code: "settings/rejected", message: 'Config field "cron" is not volatile', cause: nested }, "fallback"), /^settings\/rejected: Config field "cron" is not volatile$/)
+})
+
+test("persistField fences with the form revision, folds the accepted view into the mirror, and returns readable refusals", async () => {
+  const { module } = load()
+  const { persistField } = module.internals
+  const calls = []
+  let reply = { ok: true, value: { ns: "auto-update", revision: 4, value: {} } }
+  let thrown
+  let loads = 0
+  const accepted = []
+  const remote = {
+    settings: {
+      async mutate(...args) {
+        calls.push(args)
+        if (thrown !== undefined) throw thrown
+        return reply
+      },
+    },
+  }
+  const form = { getSnapshot: () => ({ revision: 3 }) }
+  const mirror = {
+    getSnapshot: () => ({ view: { namespaces: [{ ns: "auto-update", revision: 3 }] } }),
+    acceptView: (view) => accepted.push(view),
+    async load() { loads += 1 },
+  }
+  // Success: one call, official (ns, ops, revision) shape, view folded into the shared mirror.
+  const ok = await persistField(form, remote, mirror, "auto-update", "enabled", true, "fallback")
+  assert.equal(ok.ok, true)
+  assert.equal(JSON.stringify(calls.at(-1)), JSON.stringify(["auto-update", [{ op: "set", path: ["enabled"], value: true }], 3]))
+  assert.equal(accepted.length, 1)
+  assert.equal(accepted[0].revision, 4)
+  // Refusal: the host's code, message and namespace survive instead of a bare code.
+  reply = { ok: false, error: { code: "settings/rejected", message: 'Config field "cron" is not volatile', ns: "auto-update" } }
+  const refused = await persistField(form, remote, mirror, "auto-update", "cron", "0 4 * * *", "fallback")
+  assert.equal(refused.ok, false)
+  assert.equal(refused.reason, 'settings/rejected: Config field "cron" is not volatile [auto-update]')
+  assert.equal(loads, 0, "a non-conflict refusal is not retried")
+  // Conflict: the mirror is reloaded once and the write is retried with the new revision.
+  let attempts = 0
+  reply = undefined
+  const conflictRemote = {
+    settings: {
+      async mutate(ns, ops, revision) {
+        attempts += 1
+        if (attempts === 1) return { ok: false, error: { code: "settings/conflict", message: "changed since it was read", ns, expected: revision, actual: 7 } }
+        return { ok: true, value: { ns, revision: 8, value: {} } }
+      },
+    },
+  }
+  const movingMirror = { getSnapshot: () => ({ view: { namespaces: [{ ns: "auto-update", revision: 7 }] } }), acceptView: () => {}, async load() { loads += 1 } }
+  const retried = await persistField(form, conflictRemote, movingMirror, "auto-update", "intervalHours", 3, "fallback")
+  assert.equal(retried.ok, true)
+  assert.equal(attempts, 2)
+  assert.equal(loads, 1)
+  // A thrown RemoteError is caught and reported with its message, not left unhandled.
+  thrown = Object.assign(new Error('No configurable plugin entry "auto-update"'), { code: "settings/rejected", ns: "auto-update" })
+  const failed = await persistField(form, remote, mirror, "auto-update", "enabled", false, "fallback")
+  assert.equal(failed.ok, false)
+  assert.match(failed.reason, /No configurable plugin entry "auto-update"/)
+  // No raw remote: the official form controller is the fallback, and its boolean result is respected.
+  thrown = undefined
+  let formCalls = 0
+  const formOnly = { async set(field, value) { formCalls += 1; return field === "enabled" && value === true } }
+  assert.equal((await persistField(formOnly, {}, undefined, "auto-update", "enabled", true, "fallback")).ok, true)
+  assert.equal((await persistField(formOnly, {}, undefined, "auto-update", "enabled", false, "fallback")).ok, false)
+  assert.equal(formCalls, 2)
 })
 
 test("the panel parses a crontab the same way the host does, and rejects bad fields", async () => {

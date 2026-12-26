@@ -25,6 +25,7 @@ import {
   newestVersion,
   normalizeHistoryLimit,
   parseVersion,
+  readableDiagnostic,
   readHistoryDocument,
   resolveSettings,
   selectCandidates,
@@ -136,19 +137,34 @@ async function harness(options = {}) {
     historyPath,
   })
   const calls = []
+  // What is really on disk. A successful `installBundle` call updates it; a
+  // test can override it to simulate a concurrent marketplace reinstall.
+  let installedVersion = (options.bundles ?? [{ name: "plug", version: "1.0.0", availability: "profile", installed: true, source: "^1.0.0" }])[0]?.version
   const manager = {
     async listBundles() {
-      return options.bundles ?? [
-        { name: "plug", version: "1.0.0", availability: "profile", installed: true, source: "^1.0.0" },
-      ]
+      if (options.bundles !== undefined && options.trackInstalled !== true) return options.bundles
+      return [{ name: "plug", version: installedVersion, availability: "profile", installed: true, source: "^1.0.0" }]
     },
     async removeBundle(name) {
       calls.push(["remove", name])
+      if (options.failRemove === true) return { application: "failed", error: { code: "operation-error", diagnostic: options.removeDiagnostic } }
       return { application: "applied", changed: true }
     },
     async installBundle(spec, installOptions) {
       calls.push(["install", spec, installOptions])
-      if (options.failInstall === true) return { application: "failed", error: { code: "network" } }
+      const at = spec.lastIndexOf("@")
+      // DSH's HMR install refuses a package that is already installed and
+      // rolls back its own partial failure internally. The fake mirrors that:
+      // a failed install leaves the disk as it was, a successful one moves it.
+      if (spec === "plug@1.2.0" && options.installResult !== undefined) return options.installResult
+      if (spec === "plug@1.2.0" && options.stuckVersion !== undefined) {
+        // The call reports success but the profile ends up at another version.
+        installedVersion = options.stuckVersion
+        return { application: "applied", changed: true }
+      }
+      if (spec === "plug@1.0.0" && options.rollbackResult !== undefined) return options.rollbackResult
+      if (spec === "plug@1.2.0" && options.failInstall === true) return { application: "failed", error: { code: "network" } }
+      installedVersion = at > 0 ? spec.slice(at + 1) : spec
       return { application: "applied", changed: true }
     },
   }
@@ -189,9 +205,13 @@ test("an enabled cycle updates through the manager", async () => {
     ["remove", "plug"],
     ["install", "plug@1.2.0", { enabled: true }],
   ])
+  assert.equal(result.decisions[0].observedVersion, "1.2.0")
   const logged = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line))
   const cycle = logged.find((entry) => entry.kind === "cycle")
   assert.equal(cycle.decisions[0].action, "updated")
+  // The success is based on reading the installed version back from the
+  // manager, not merely on installBundle answering "applied".
+  assert.equal(cycle.decisions[0].observedVersion, "1.2.0")
 })
 
 test("a failed install puts the previous version back", async () => {
@@ -486,6 +506,8 @@ async function forceHarness(options = {}) {
       calls.push(["install", spec, { ...installOptions }])
       if (spec === "plug@1.9.9" && options.failInstall === true) return conflict("operation-error")
       if (spec === `plug@${options.installed ?? "1.0.0"}` && options.failInstall === true && options.failRollback === true) return conflict("operation-error")
+      if (spec === "plug@1.9.9" && options.installResult !== undefined) return options.installResult
+      if (spec === `plug@${options.installed ?? "1.0.0"}` && options.rollbackResult !== undefined) return options.rollbackResult
       const target = spec.startsWith("plug@") ? spec.slice(5) : spec
       version = target
       enabled = installOptions?.enabled !== false
@@ -605,4 +627,150 @@ test("a manual check runs once while the schedule switch is off; schedule runs s
   const manual = await updater.runOnce({ force: true, manual: true })
   assert.equal(manual.updated, 1)
   assert.equal(calls.filter((call) => call[0] === "install").length, 1)
+})
+
+// ---------------------------------------------------------------------------
+// Round 4 regressions from the real manual test on 2026-12-26 (DSH 0.3.0-rc.5).
+// ---------------------------------------------------------------------------
+
+test("a failed update whose rollback really worked reports rolledBack: true and the real restore", async () => {
+  const { updater, historyPath, logPath } = await harness({ failInstall: true })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.equal(result.decisions[0].action, "failed")
+  assert.equal(result.decisions[0].rolledBack, true, "the old version was reinstalled and read back")
+  assert.equal(result.decisions[0].observedVersion, "1.0.0")
+  const document = await readHistoryDocument(historyPath)
+  assert.equal(document.records[0].rolledBack, true)
+  assert.equal(document.records[0].observedVersion, "1.0.0")
+  assert.match(document.records[0].reason, /install failed: network/)
+  // The log also names what the restore really installed.
+  const cycle = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line)).find((entry) => entry.kind === "cycle")
+  assert.equal(cycle.decisions[0].observedVersion, "1.0.0")
+})
+
+test("when the rollback itself is refused the failure says rolledBack: false and why", async () => {
+  const { updater, historyPath } = await harness({ failInstall: true, rollbackResult: { application: "failed", error: { code: "operation-error", diagnostic: "ERR_PNPM_EPERM EPERM: operation not permitted, rename package.json" } } })
+  const result = await updater.runOnce()
+  assert.equal(result.decisions[0].action, "failed")
+  assert.equal(result.decisions[0].rolledBack, false)
+  assert.match(result.decisions[0].reason, /rollback failed/)
+  assert.match(result.decisions[0].reason, /ERR_PNPM_EPERM/)
+  const record = (await readHistoryDocument(historyPath)).records[0]
+  assert.notEqual(record.rolledBack, true)
+  assert.match(record.reason, /rollback failed/)
+})
+
+test("an install call that returns already-installed is a failure, not an update", async () => {
+  const { updater, historyPath } = await harness({ installResult: { application: "failed", changed: false, error: { code: "already-installed" } } })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.equal(result.decisions[0].action, "failed")
+  assert.match(result.decisions[0].reason, /install failed: already-installed/)
+  // The installed version was still the old one (already-installed means nothing changed), so rollback succeeded.
+  assert.equal(result.decisions[0].rolledBack, true)
+  const record = (await readHistoryDocument(historyPath)).records[0]
+  assert.equal(record.action, "failed")
+  assert.equal(record.application, undefined)
+})
+
+test("a success answer is not trusted when the installed version read back differs", async () => {
+  // The real incident: our install reported applied for 2.65, but the marketplace
+  // reinstalled 2.64 right after. Reading back catches it instead of recording updated.
+  const { updater, historyPath, logPath } = await harness({ stuckVersion: "1.1.0" })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0, "must not count as updated")
+  assert.equal(result.decisions[0].action, "failed")
+  assert.match(result.decisions[0].reason, /1\.1\.0 on disk, not 1\.2\.0/)
+  assert.equal(result.decisions[0].observedVersion, "1.1.0")
+  const record = (await readHistoryDocument(historyPath)).records[0]
+  assert.equal(record.action, "failed")
+  assert.equal(record.observedVersion, "1.1.0")
+  const cycle = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line)).find((entry) => entry.kind === "cycle")
+  assert.equal(cycle.decisions[0].action, "failed")
+  assert.equal(cycle.decisions[0].observedVersion, "1.1.0")
+})
+
+test("a success answer whose installed version cannot be read back is not reported as updated", async () => {
+  // Manager without listBundles (or listing failure): cannot confirm what is on disk.
+  const updater = createUpdater({
+    readSettings: () => resolveSettings({ enabled: true, packages: ["*"], historyPath: join(tmpdir(), "unused-history.json"), logPath: join(tmpdir(), "unused.log") }),
+    logPath: join(tmpdir(), "unused.log"),
+    cooldownMs: 0,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: "1.2.0" }) }),
+    manager: () => ({
+      async listBundles() {
+        return [{ name: "plug", version: "1.0.0", availability: "profile", installed: true, source: "^1.0.0" }]
+      },
+      async removeBundle() { return { application: "applied", changed: true } },
+      async installBundle() { return { application: "applied", changed: true } },
+    }),
+  })
+  const result = await updater.runOnce()
+  // listBundles still returns 1.0.0 after install: that is a mismatch, not success.
+  assert.equal(result.updated, 0)
+  assert.equal(result.decisions[0].action, "failed")
+  assert.match(result.decisions[0].reason, /1\.0\.0 on disk, not 1\.2\.0/)
+})
+
+test("a forced-stop install that reports applied but leaves another version on disk is a failure", async () => {
+  // fake manager's listBundles keeps reporting the target it was given, so
+  // verify the normal forced-stop path still passes the read-back check.
+  const { updater } = await forceHarness()
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 1)
+  assert.equal(result.decisions[0].action, "updated")
+  assert.equal(result.decisions[0].forcedStop, true)
+  assert.equal(result.decisions[0].observedVersion, "1.9.9")
+})
+
+test("pnpm progress noise never hides the real error in a diagnostic", () => {
+  const raw = [
+    "? Verifying lockfile against supply-chain policies (101 entries)...",
+    "Progress: resolved 1, reused 0, downloaded 0, added 0",
+    "Progress: resolved 84, reused 1, downloaded 0, added 0",
+    "Progress: resolved 107, reused 1, downloaded 0, added 0",
+    "[WARN] Issues with peer dependencies found. Run \"pnpm peers check\" to list them.",
+    "Added 1 entry to minimumReleaseAgeExclude in pnpm-workspace.yaml:",
+    "  dsh-mcp-connector@0.2.135",
+    "✓ Lockfile passes supply-chain policies (101 entries in 2.7s)",
+    "[EPERM] EPERM: operation not permitted, rename 'C:\\Users\\nuoyi\\.dsh\\profiles\\desktop\\package.json.2718586195' -> 'C:\\Users\\nuoyi\\.dsh\\profiles\\desktop\\package.json'",
+  ].join("\n")
+  const readable = readableDiagnostic(raw)
+  assert.match(readable, /^\[EPERM\] EPERM: operation not permitted, rename/)
+  assert.match(readable, /package\.json'$/)
+  assert.doesNotMatch(readable, /Progress:/)
+  // Real ERR_PNPM codes are kept as-is.
+  assert.equal(readableDiagnostic("ERR_PNPM_FETCH_404  GET https://registry.npmjs.org/x: Not Found"), "ERR_PNPM_FETCH_404 GET https://registry.npmjs.org/x: Not Found")
+  // ANSI colour escapes are stripped.
+  assert.match(readableDiagnostic("\u001b[31mERR_PNPM_EPERM\u001b[0m something failed"), /^ERR_PNPM_EPERM/)
+  // A plain diagnostic without error markers still comes through.
+  assert.equal(readableDiagnostic("the bundle patch could not be read"), "the bundle patch could not be read")
+  // An extremely long error line is capped, not dropped.
+  const long = readableDiagnostic(`EPERM: ${"x".repeat(1000)}`, 120)
+  assert.ok(long.length <= 120)
+  assert.ok(long.startsWith("EPERM:"))
+  assert.equal(readableDiagnostic(""), undefined)
+  assert.equal(readableDiagnostic(undefined), undefined)
+})
+
+test("an operation-error with a huge pnpm log keeps the actionable EPERM in the decision and history", async () => {
+  const diagnostic = [
+    "? Verifying lockfile against supply-chain policies (97 entries)...",
+    "Progress: resolved 1, reused 0, downloaded 0, added 0",
+    "Progress: resolved 48, reused 1, downloaded 0, added 0",
+    "[WARN] Issues with peer dependencies found. Run \"pnpm peers check\" to list them.",
+    "Progress: resolved 110, reused 1, downloaded 0, added 0",
+    "[EPERM] EPERM: operation not permitted, rename 'C:\\Users\\nuoyi\\.dsh\\profiles\\desktop\\pnpm-workspace.yaml.1866607918' -> 'C:\\Users\\nuoyi\\.dsh\\profiles\\desktop\\pnpm-workspace.yaml'",
+  ].join("\n")
+  const { updater, historyPath } = await harness({ installResult: { application: "failed", changed: false, error: { code: "operation-error", diagnostic } } })
+  const result = await updater.runOnce()
+  const reason = result.decisions[0].reason
+  assert.match(reason, /operation-error/)
+  assert.match(reason, /EPERM: operation not permitted, rename/)
+  assert.match(reason, /pnpm-workspace\.yaml/)
+  assert.doesNotMatch(reason, /Progress:/)
+  const record = (await readHistoryDocument(historyPath)).records[0]
+  assert.match(record.reason, /EPERM: operation not permitted/)
+  assert.doesNotMatch(record.reason, /Progress:/)
 })

@@ -11,7 +11,6 @@ import z from "@deepseek-ai/schemastery"
 import { DEFAULTS, createUpdater, normalizeHistoryLimit, resolveSettings } from "./lib/plan.js"
 import { createHistoryRoute } from "./lib/history-route.js"
 import { runOutsideHmr } from "./lib/hmr.js"
-import { rootContextOf } from "./lib/root.js"
 import { POLL_MS, planDelay } from "./lib/schedule.js"
 
 export * from "./lib/plan.js"
@@ -239,8 +238,16 @@ export function apply(ctx, rawConfig) {
     }
   }, "auto-update: schedule")
 
-  // A settings edit is a deliberate "look now", and so is a management change;
-  // without these the next look would wait for the interval to pass.
+  // A settings edit is the only event that starts update work outside the
+  // timer. `plugin-manager/changed` is deliberately NOT a trigger: DSH's own
+  // plugin marketplace and the plugin manager page emit it while they install
+  // or update bundles themselves. Starting our own remove/install cycle from
+  // that event made two managers operate on the same profile concurrently
+  // (the marketplace's install and our cycle raced over the same package, and
+  // its final reinstall silently replaced the version our cycle had reported).
+  // The timer and the panel's explicit "Check now" (which writes `trigger`)
+  // remain the only entry points; management changes made elsewhere are left
+  // to whoever made them.
   ctx.effect(() => {
     // The loader emits this one filtered to the edited plugin's own fiber, so it
     // must be heard here rather than on the root.
@@ -294,32 +301,6 @@ export function apply(ctx, rawConfig) {
       clearTimeout(retryTimer)
     }
   }, "auto-update: settings changes")
-
-  // A management change is the natural moment to look again; the next tick
-  // would otherwise wait for the interval to pass.
-  ctx.effect(() => {
-    // The manager emits on its own context, which bubbles to the root — not to
-    // a sibling row. Listen on the root so a management change is noticed.
-    // `ctx.root` is not an injectable service on Cordis 4's strict context
-    // proxy (reading it throws `cannot get property "root" without inject`);
-    // the root context lives under the global `Context.root` symbol instead.
-    const host = rootContextOf(ctx)
-    const listener = () => {
-      // `plugin-manager/changed` is emitted from inside the manager's own HMR
-      // transaction; starting our cycle inside it makes removeBundle fail with
-      // "HMR transactions cannot be nested". Escape that transaction first.
-      const pending = runOutsideHmr(hmrOf(), () => updater.runOnce({ force: true }))
-      void pending.catch(() => {})
-    }
-    // Cordis 4 `on()` returns the disposer; `ctx.off` does not exist, so a
-    // reloaded instance must use that disposer or the old listener stays on
-    // the root context and keeps reacting to every management change.
-    const off = host.on?.("plugin-manager/changed", listener)
-    return () => {
-      if (typeof off === "function") off()
-      host.off?.("plugin-manager/changed", listener)
-    }
-  }, "auto-update: manager changes")
 
   void updater.log({ kind: "plugin-started", pid: process.pid, platform: process.platform }).catch(() => {})
 }

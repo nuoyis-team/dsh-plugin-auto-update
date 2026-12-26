@@ -49,7 +49,11 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 - **Cordis 4 兼容**：根上下文改读 `Symbol.for("cordis.root")`，不再读会抛 `cannot get property "root" without inject` 的 `ctx.root`。
 - **「立即检查」修复**：DSH 0.3 的远程 API `pluginManager.listBundles` 需要 1 个参数对象，之前传 0 个参数报 `expected 1 argument(s), got 0`，面板显示「读取已安装插件列表失败」。现改为 `listBundles({})`。
 - **手动检查可用**：点「立即检查」是明确的一次性检查/更新，即使定时总开关关着也会执行一次（定时任务仍遵守总开关）；按钮会等 `trigger` 写入成功后再轮询刷新。
-- **修复 `HMR transactions cannot be nested`**：在 DSH 0.3 上，设置写入和 `plugin-manager/changed` 都发生在 HMR 事务（`hmr.runExclusive`）内部；监听器在这里直接调用管理器会被 HMR 拒绝（`remove failed: operation-error — HMR transactions cannot be nested`）。现在监听器、定时器和手动重试都先经 `hmr.executing.exit` 脱离 HMR 事务上下文，再启动更新周期；`plugin-manager/changed` 仍受冷却保护，不会因我们自己安装触发死循环。
+- **修复 `HMR transactions cannot be nested`**：在 DSH 0.3 上，设置写入和 `plugin-manager/changed` 都发生在 HMR 事务（`hmr.runExclusive`）内部；监听器在这里直接调用管理器会被 HMR 拒绝（`remove failed: operation-error — HMR transactions cannot be nested`）。现在定时器和手动重试都先经 `hmr.executing.exit` 脱离 HMR 事务上下文，再启动更新周期。
+- **不再跟随 `plugin-manager/changed` 自动补跑（修复与插件市场并发抢装）**：旧版对任何管理变更都强制跑一轮更新，导致插件市场（`dshmarket`）正在更新同一个包时，本插件也发起 `removeBundle`/`installBundle`，两边互相覆盖版本，更新记录还会虚报版本。现在只有定时器和面板「立即检查」会启动更新周期；别的插件或市场做的安装、卸载、更新完全留给操作者自己。`plugin-manager/changed` 监听器已整体移除（定时器和手动触发仍用 `hmr.executing.exit` 脱离 HMR 事务）。
+- **更新结果如实读取磁盘版本**：`installBundle` 返回 `applied` 后不再直接当作成功，而是用管理器读回当前实际安装的版本；读回版本与目标版本不一致（或读不到）就记为失败并写明「install reported success but … is X on disk, not Y」，不再写入 `updated`。`already-installed` 等拒绝也正确记为失败。回滚是否成功同样以实际读回为准：回滚调用被拒或读回版本不对时 `rolledBack: false` 并在原因里写 `rollback failed: …`，不再无条件声称已回滚。日志/历史的决策新增 `observedVersion`（实际读回的版本）。
+- **失败原因可读（不再被 pnpm 进度日志淹没）**：以前 `operation-error` 只取 `diagnostic` 的前 200 个字符，全是 `Progress:` / `? Verifying …` 进度行，真正的错误（如 `[EPERM] EPERM: operation not permitted, rename '…package.json…' -> '…package.json'`、`ERR_PNPM_*`）被截掉。现在先挑出错误行、去掉进度/警告等噪声再截断到 400 字符，日志与更新记录都能直接看到真实原因。
+- **保存失败不再只显示 `settings/rejected`**：面板把宿主返回的 `code`、`message`、命名空间（及 `cause`）一起显示（例如 `settings/rejected: Config field "cron" is not volatile [auto-update]`），并改用 `configForms` 表单快照里的 revision 做写入栅栏、冲突时刷新镜像重试一次、成功后把返回的命名空间视图合并进共享镜像。注意：`settings/rejected` 是宿主对所有非冲突写入异常的通用包装，真实原因在 message 里；若宿主没给 message 只给 code，面板会提示「写入被宿主拒绝，请在宿主日志查看原因」，不再显示无意义的 `refused`。
 - **自定义 crontab + 面板开关**：面板新增「启用自动更新」开关、定时方式和 crontab 输入框，详见下面「定时：固定间隔或 crontab」。
 - **插件正在使用时智能停用重开**：参见下面「插件正在使用时的更新策略」。
 
@@ -126,6 +130,14 @@ DSH 的 `pluginManager.removeBundle` 在某些插件仍被运行时配置（或�
 ```
 
 `action` 有 `current` / `would-update` / `updated` / `failed` / `error`。
+
+**更新/失败判定（自第 4 轮起）**：
+
+- `updated` 只在 `installBundle` 返回成功**且**管理器读回的已安装版本等于目标版本时记录，决策/历史里带 `observedVersion`（实际读回的版本）。
+- 安装调用返回 `applied` 但读回版本不符或读不到 → `failed`，原因写明 `install reported success but <pkg> is <实际> on disk, not <目标>`（或 `could not be read back; actual installed version is unknown`）。
+- 失败后的回滚是否成功也以读回为准：`rolledBack: true` 表示旧版本确实重新装上并被读回；回滚被拒或读回不符时为 `rolledBack: false`，原因追加 `rollback failed: …`。
+- `operation-error` 的 `diagnostic` 会优先保留 `ERR_PNPM_*` / `ERR_*` / `EPERM` / `EACCES` / `ENOENT` / `ENOSPC` / `EBUSY` / `EEXIST` / `[ERROR]` 行，剔除 `Progress:`、`Packages:`、`? Verifying`、`[WARN]` 等 pnpm 进度噪声后再截断到 400 字符。
+- 本插件**不再**因 `plugin-manager/changed`（插件市场、插件管理页或用户手动安装/卸载）自动启动更新周期；并发场景下由用户/市场自己的操作负责，本插件只会在定时或「立即检查」时行动，并如实报告自己读到/验证到的结果。
 
 ## 边界（有意为之）
 
