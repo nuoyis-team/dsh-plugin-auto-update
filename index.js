@@ -287,8 +287,9 @@ export function apply(ctx, rawConfig) {
       // changing the installed package just because a policy was edited.
       void resize(false).catch(() => {})
     }
-    ctx.on?.("loader/volatile-update", listener)
+    const off = ctx.on?.("loader/volatile-update", listener)
     return () => {
+      if (typeof off === "function") off()
       ctx.off?.("loader/volatile-update", listener)
       clearTimeout(retryTimer)
     }
@@ -310,8 +311,12 @@ export function apply(ctx, rawConfig) {
       const pending = runOutsideHmr(hmrOf(), () => updater.runOnce({ force: true }))
       void pending.catch(() => {})
     }
-    host.on?.("plugin-manager/changed", listener)
+    // Cordis 4 `on()` returns the disposer; `ctx.off` does not exist, so a
+    // reloaded instance must use that disposer or the old listener stays on
+    // the root context and keeps reacting to every management change.
+    const off = host.on?.("plugin-manager/changed", listener)
     return () => {
+      if (typeof off === "function") off()
       host.off?.("plugin-manager/changed", listener)
     }
   }, "auto-update: manager changes")

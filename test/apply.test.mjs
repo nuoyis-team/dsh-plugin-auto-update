@@ -55,6 +55,8 @@ async function mount(options = {}) {
     on(name, listener) {
       if (!listeners.has(name)) listeners.set(name, [])
       listeners.get(name).push(listener)
+      // Cordis 4 contexts return a disposer from `on()` and have no `off()`.
+      return () => events.off(name, listener)
     },
     off(name, listener) {
       listeners.set(name, (listeners.get(name) ?? []).filter((entry) => entry !== listener))
@@ -129,7 +131,7 @@ async function mount(options = {}) {
   const dispose = () => {
     for (const cleanup of cleanups.reverse()) cleanup()
   }
-  return { dir, logPath, historyPath, values, hmr, root, calls, settingsRow, dispose }
+  return { dir, logPath, historyPath, values, hmr, root, calls, settingsRow, listeners, dispose }
 }
 
 async function logEntries(path) {
@@ -277,5 +279,52 @@ test("a long scheduled wait is clamped and re-armed rather than firing early", a
     assert.equal(schedule.enabled, true)
   } finally {
     world.dispose()
+  }
+})
+
+test("disposing a mounted instance removes its root and settings listeners", async () => {
+  const world = await mount({ config: { initialDelayMinutes: 60 } })
+  try {
+    // Cordis contexts return a disposer from `on()` and have no `off()`;
+    // cleanup must call that disposer.
+    assert.equal((world.listeners.get("plugin-manager/changed") ?? []).length, 1)
+    assert.equal((world.listeners.get("loader/volatile-update") ?? []).length, 1)
+    world.dispose()
+    assert.equal((world.listeners.get("plugin-manager/changed") ?? []).length, 0)
+    assert.equal((world.listeners.get("loader/volatile-update") ?? []).length, 0)
+    world.calls.length = 0
+    world.root.emit("plugin-manager/changed", { reason: "install" })
+    world.root.emit("loader/volatile-update", [["trigger"]])
+    await wait(80)
+    assert.equal(world.calls.length, 0, "a disposed instance must not react to later events")
+  } finally {
+    world.dispose()
+  }
+})
+
+test("only the currently mounted instance reacts after an HMR reload", async () => {
+  const hmr = fakeHmr()
+  const first = await mount({ hmr, config: { initialDelayMinutes: 60 } })
+  const second = await mount({ hmr, config: { initialDelayMinutes: 60 } })
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/plug/latest")) return { ok: true, json: async () => ({ version: "1.2.0" }) }
+    return { ok: true, json: async () => ({ version: "1.0.0" }) }
+  }
+  try {
+    first.dispose()
+    assert.equal((second.listeners.get("plugin-manager/changed") ?? []).length, 1)
+    second.root.emit("plugin-manager/changed", { reason: "install" })
+    assert.equal(await waitFor(() => second.calls.some((call) => call[0] === "listBundles")), true)
+    assert.equal(first.calls.length, 0, "the replaced instance stays silent")
+    const cycles = (await waitFor(async () => {
+      const entries = await logEntries(second.logPath)
+      return entries.length > 0
+    }), await logEntries(second.logPath))
+    assert.equal(cycles.filter((entry) => entry.kind === "cycle").length, 1)
+  } finally {
+    globalThis.fetch = realFetch
+    first.dispose()
+    second.dispose()
   }
 })
