@@ -14,6 +14,7 @@ import test from "node:test"
 
 import {
   acceptsUpdate,
+  activeSessionReport,
   appendHistory,
   clearHistory,
   compareVersions,
@@ -430,4 +431,178 @@ test("a context without the root symbol falls back to itself", () => {
   const ctx = { events: {} }
   assert.equal(rootContextOf(ctx), ctx)
   assert.equal(rootContextOf(null), null)
+})
+
+
+/** What DSH's ctx.agents exposes: a live registry with per-agent turn status. */
+function fakeAgents(statuses) {
+  return { list: () => statuses.map((status, index) => ({ id: `session-${index + 1}`, status })) }
+}
+
+test("active sessions are counted, and an unknown registry fails closed", () => {
+  assert.deepEqual(activeSessionReport(fakeAgents(["idle", "running", "idle"])), { known: true, count: 1, sessions: ["session-2"] })
+  assert.deepEqual(activeSessionReport(fakeAgents(["idle"])), { known: true, count: 0, sessions: [] })
+  assert.equal(activeSessionReport(undefined).known, false)
+  assert.equal(activeSessionReport({}).known, false)
+  assert.equal(activeSessionReport({ list: () => { throw new Error("disposed") } }).known, false)
+  const broken = { list: () => [{ get status() { throw new Error("gone") } }] }
+  assert.equal(activeSessionReport(broken).known, false)
+})
+
+/**
+ * A DSH 0.3-style manager whose removeBundle refuses bundle-in-use while a row
+ * is still enabled, mirroring selectBundle(false) already having happened.
+ * Rows are recreated under new ids when a bundle is installed again.
+ */
+async function forceHarness(options = {}) {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-auto-update-force-"))
+  const logPath = join(directory, "log.jsonl")
+  const historyPath = join(directory, "history.json")
+  const settings = resolveSettings({ enabled: true, packages: ["*"], dryRun: false, logPath, historyPath })
+  const calls = []
+  let generation = 0
+  let rows = [{ entryId: `row-${++generation}`, rowId: "plug-row", moduleName: "plug-module", enabled: true, readOnlyReason: undefined }]
+  let enabled = true
+  let version = options.installed ?? "1.0.0"
+  const conflict = (reason) => ({ application: "failed", changed: false, error: { code: reason } })
+  let agents = Object.hasOwn(options, "agents") ? options.agents : fakeAgents(["idle"])
+  const manager = {
+    async listBundles(opts) {
+      if (opts === undefined) throw new Error("host listBundles must receive an options object")
+      return [{ name: "plug", version, availability: "profile", installed: true, source: "^1.0.0", enabled, removable: true, rows: rows.map(({ enabled: _e, ...row }) => row) }]
+    },
+    async listPlugins() {
+      return rows.map((row) => ({ ...row }))
+    },
+    async removeBundle(name) {
+      calls.push(["remove", name, { enabled, rows: rows.map((row) => row.enabled) }])
+      if (options.refuseRemoval === true) return { application: "failed", error: { code: options.refuseCode ?? "operation-error" } }
+      enabled = false
+      if (rows.some((row) => row.enabled)) return conflict("bundle-in-use")
+      version = "0.0.0-removed"
+      return { application: "applied", changed: true }
+    },
+    async installBundle(spec, installOptions) {
+      calls.push(["install", spec, { ...installOptions }])
+      if (spec === "plug@1.9.9" && options.failInstall === true) return conflict("operation-error")
+      if (spec === `plug@${options.installed ?? "1.0.0"}` && options.failInstall === true && options.failRollback === true) return conflict("operation-error")
+      const target = spec.startsWith("plug@") ? spec.slice(5) : spec
+      version = target
+      enabled = installOptions?.enabled !== false
+      rows = [{ entryId: `row-${++generation}`, rowId: "plug-row", moduleName: "plug-module", enabled: false, readOnlyReason: undefined }]
+      return { application: "applied", changed: true, enabled, version }
+    },
+    async setPluginEnabled(entryId, next) {
+      calls.push(["setPluginEnabled", entryId, next])
+      if (options.failDisable === true && next === false) return conflict("operation-error")
+      const row = rows.find((item) => item.entryId === entryId)
+      if (row === undefined) return conflict("unknown-plugin")
+      if (row.readOnlyReason !== undefined) return conflict(row.readOnlyReason)
+      if (row.enabled === next && options.lieAboutEnable === true) return { application: "applied", changed: false }
+      row.enabled = next
+      if (options.toggleAgentsOnDisable === true && next === false) agents = fakeAgents(["running"])
+      return { application: "applied", changed: true, enabled: next }
+    },
+    async setBundleEnabled(name, next) {
+      calls.push(["setBundleEnabled", name, next])
+      enabled = next
+      if (next && options.failReselect === true) return conflict("operation-error")
+      return { application: "applied", changed: true, enabled: next }
+    },
+  }
+  const fetchImpl = async (url) => {
+    const name = decodeURIComponent(url.split("/").slice(-2)[0])
+    return { ok: true, json: async () => ({ version: name === "plug" ? "1.9.9" : "1.0.0" }) }
+  }
+  const updater = createUpdater({
+    readSettings: () => settings,
+    logPath,
+    manager: () => manager,
+    agents: () => agents,
+    fetchImpl,
+    cooldownMs: 0,
+  })
+  return { updater, calls, logPath, historyPath, settings }
+}
+
+test("bundle-in-use is not forced while a session is still running", async () => {
+  const { updater, calls, logPath } = await forceHarness({ agents: fakeAgents(["idle", "running"]) })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.equal(result.decisions[0].action, "failed")
+  assert.match(result.decisions[0].reason, /bundle-in-use/)
+  assert.match(result.decisions[0].reason, /1 session\(s\) still running/)
+  assert.deepEqual(calls.map((call) => call[0]), ["remove", "setBundleEnabled"])
+  // The deselect done by DSH before its refusal is undone: selection on again.
+  assert.equal(calls.at(-1)[2], true)
+  const entries = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line))
+  assert.equal(entries.some((entry) => entry.kind === "force-stop"), false)
+})
+
+test("an unreadable session registry fails closed instead of force-stopping", async () => {
+  const { updater, calls } = await forceHarness({ agents: undefined })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.match(result.decisions[0].reason, /cannot be checked/)
+  assert.equal(calls.some((call) => call[0] === "setPluginEnabled"), false)
+})
+
+test("bundle-in-use with no running session force-stops, updates and turns the rows on again", async () => {
+  const { updater, calls, logPath } = await forceHarness({ agents: fakeAgents(["idle", "maintenance"]) })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 1)
+  assert.equal(result.decisions[0].action, "updated")
+  assert.equal(result.decisions[0].forcedStop, true)
+  const kinds = calls.map((call) => call[0])
+  assert.deepEqual(kinds, [
+    "remove", "setBundleEnabled", "setPluginEnabled", "remove", "install", "setPluginEnabled",
+  ])
+  // Row id after reinstall is new: re-enable matches by module name.
+  assert.deepEqual(calls.at(-1), ["setPluginEnabled", "row-2", true])
+  const entries = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line))
+  const events = entries.filter((entry) => entry.kind === "force-stop").map((entry) => entry.action)
+  assert.deepEqual(events, ["disabled", "updated-and-reenabled"])
+  assert.equal(entries.at(-1).decisions[0].forcedStop, true)
+})
+
+// A failed install after the forced stop puts the old version back AND switches the rows on.
+test("a failed install after a forced stop restores the old version and enabled rows", async () => {
+  const { updater, calls } = await forceHarness({ failInstall: true })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.equal(result.decisions[0].action, "failed")
+  assert.equal(result.decisions[0].forcedStop, true)
+  const installs = calls.filter((call) => call[0] === "install").map((call) => call[1])
+  assert.deepEqual(installs, ["plug@1.9.9", "plug@1.0.0"])
+  const setCalls = calls.filter((call) => call[0] === "setPluginEnabled")
+  assert.equal(setCalls.at(-1)[1], "row-2")
+  assert.equal(setCalls.at(-1)[2], true)
+})
+
+test("a non bundle-in-use refusal does not attempt a force stop", async () => {
+  const { updater, calls } = await forceHarness({ refuseRemoval: true, refuseCode: "not-removable" })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.match(result.decisions[0].reason, /not-removable/)
+  assert.equal(calls.some((call) => call[0] === "setPluginEnabled"), false)
+})
+
+test("a session that starts while the rows are being stopped cancels the update and re-enables", async () => {
+  const { updater, calls } = await forceHarness({ toggleAgentsOnDisable: true })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.match(result.decisions[0].reason, /started while stopping/)
+  assert.equal(calls.filter((call) => call[0] === "remove").length, 1)
+  assert.equal(calls.at(-1)[2], true)
+})
+
+test("a manual check runs once while the schedule switch is off; schedule runs stay disabled", async () => {
+  const { updater, calls, settings } = await forceHarness()
+  settings.enabled = false
+  const scheduled = await updater.runOnce()
+  assert.equal(scheduled.skipped, "disabled")
+  assert.deepEqual(calls, [])
+  const manual = await updater.runOnce({ force: true, manual: true })
+  assert.equal(manual.updated, 1)
+  assert.equal(calls.filter((call) => call[0] === "install").length, 1)
 })

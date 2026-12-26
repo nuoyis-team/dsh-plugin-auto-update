@@ -20,6 +20,10 @@ plugin page and tick the plugins that may upgrade themselves.
 - Updates go through the profile's running `pluginManager` — profile write lock,
   pnpm run, bundle-patch check and HMR reload stay with it. A failed install
   **reinstalls the previous version**
+- When `bundle-in-use` (the plugin is in use) is reported: **a running session is
+  never force-closed**. With no running session, the plugin manager switches the
+  bundle's rows off, removes and installs the new version, then switches the
+  rows back on. Any failure restores the old version and re-enables the rows
 - Every update lands in an **update history** on the plugin page: which package,
   from which version to which, when, and whether it worked
 
@@ -53,6 +57,45 @@ Plugins → Install → paste the package name:
 ```
 
 > Note: 0.2.2 on npm does not include this repository's Cordis 4 fix and fails to activate on Cordis 4.2.1. Another GitHub address or an absolute local directory also works.
+
+### Fixes in this fork over upstream 0.2.2
+
+- **Cordis 4 compatibility**: the root context is read through
+  `Symbol.for("cordis.root")` instead of `ctx.root`, which throws
+  `cannot get property "root" without inject` on `@deepseek-ai/cordis` 4.2.1.
+- **Check now fixed**: DSH 0.3's typed remote `pluginManager.listBundles` takes
+  one options argument. Calling it with none raised
+  `expected 1 argument(s), got 0` and the panel showed a list error. It now sends
+  `listBundles({})`.
+- **Manual check works while the schedule is off**: pressing **Check now** is an
+  explicit one-shot run (scheduled cycles still honour the main switch). The
+  button waits for the `trigger` settings write to succeed before refreshing.
+- **Force stop and re-enable when a plugin is in use**: see below.
+
+### Update policy for `bundle-in-use`
+
+DSH's `pluginManager.removeBundle` can fail with `bundle-in-use` when rows of a
+bundle are still live, and it deselects the bundle before returning that refusal.
+This fork handles only that refusal code:
+
+1. Normal updates still go `removeBundle` -> `installBundle(new, { enabled: true })`.
+2. On `bundle-in-use`, it first restores the deselected `dsh.profile.bundles`
+   entry. It then asks DSH's `agents` service (`ctx.get("agents").list()`) for
+   live agents and treats only `status === "running"` agents as ongoing sessions.
+3. If any session is running, or the registry is missing/unreadable (fail
+   closed), the update is refused with a clear reason and the plugin stays on.
+4. With no running session it disables every loader row of that bundle through
+   `setPluginEnabled(entryId, false)`, retries removal and installation with
+   `enabled: true`, then re-enables the rows (`setPluginEnabled(..., true)`).
+   Rows are matched by entry id first and module name second (ids change after
+   reinstall). Sessions are checked again before removal; a newly started
+   session cancels the update and re-enables the rows.
+5. Removal/install failures restore the previous version and re-enable the rows;
+   a failed re-enable is reported as such, never as success. The log gets
+   `force-stop` events and decisions carry `forcedStop: true`.
+
+Only the manager's own row switches are used; no process is killed and no
+session is interrupted.
 
 ## Settings: a panel on the plugin's page
 
@@ -122,9 +165,11 @@ override in `~/.dsh/profiles/<profile>/cordis.patch.yml`. Those need a restart.
 ## Development
 
 ```bash
-node test/index.test.mjs    # the host half: cycle, history folding and its cap
-node test/client.test.mjs   # the renderer half: slot, remote envelope, labels, history route
+node test/index.test.mjs    # host: checks, update cycle, history, session guard, force stop and rollback
+node test/client.test.mjs   # renderer: slots, remote envelopes, listBundles one-arg call, block reasons, history
+node test/history-route.test.mjs
 ```
+
 
 ## License
 

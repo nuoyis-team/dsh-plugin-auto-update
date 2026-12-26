@@ -90,6 +90,9 @@ export function apply(ctx, rawConfig) {
     Object.fromEntries(Object.keys(DEFAULTS).map((key) => [key, pluck(live(), key)])),
   )
 
+  // A manual trigger that arrives while the first lookup of services is still
+  // initialising is launched once at the end of this function.
+  let pendingManual = false
   const updater = createUpdater({
     readSettings: settingsOf,
     logPath: settingsOf().logPath,
@@ -100,8 +103,17 @@ export function apply(ctx, rawConfig) {
         return undefined
       }
     },
+    // `ctx.get` is the non-strict service lookup: `agents` is optional in
+    // headless/test profiles, and a missing registry makes the updater fail
+    // closed instead of force-stopping a plugin that a session may still use.
+    agents: () => {
+      try {
+        return ctx.get?.("agents")
+      } catch {
+        return undefined
+      }
+    },
   })
-
   // The page is ours; keep the settings service from generating one.
   ctx.inject(["settings"], (child) => {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), "auto-update: settings presentation")
@@ -180,8 +192,18 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => {
     // The loader emits this one filtered to the edited plugin's own fiber, so it
     // must be heard here rather than on the root.
-    const listener = () => {
-      void updater.runOnce({ force: true }).catch(() => {})
+    let lastTrigger = settingsOf().trigger
+    const listener = (paths) => {
+      const settings = settingsOf()
+      // The panel's Check now button changes `trigger`. That is an explicit
+      // manual check and runs one cycle even when the schedule switch is off;
+      // edits to other fields keep honouring the schedule switch.
+      const triggerChanged = settings.trigger !== lastTrigger
+      const eventNamesTrigger = Array.isArray(paths) && paths.some((path) => Array.isArray(path) && path.at(-1) === "trigger")
+      const manual = triggerChanged || eventNamesTrigger
+      lastTrigger = settings.trigger
+      if (manual) pendingManual = true
+      void updater.runOnce({ force: true, manual }).catch(() => {})
     }
     ctx.on?.("loader/volatile-update", listener)
     return () => {
@@ -206,6 +228,16 @@ export function apply(ctx, rawConfig) {
       host.off?.("plugin-manager/changed", listener)
     }
   }, "auto-update: manager changes")
+
+  // A click that landed while the effects above were still being installed
+  // could have found a first cycle busy with initialisation; retry it once the
+  // plugin is fully mounted (a running cycle ignores the overlapping request).
+  if (pendingManual) {
+    pendingManual = false
+    setTimeout(() => {
+      void updater.runOnce({ force: true, manual: true }).catch(() => {})
+    }, 0)
+  }
 
   void updater.log({ kind: "plugin-started", pid: process.pid, platform: process.platform }).catch(() => {})
 }

@@ -297,3 +297,31 @@ test("the shell carrier is called on its own object too", async () => {
   })
   assert.equal(value.historyPath, "/tmp/carrier.json")
 })
+
+
+test("the client asks the 0.3 plugin-manager remote for the full bundle list with one options object", async () => {
+  const { module } = load()
+  const args = module.internals.buildBundlesRequest()
+  assert.equal(args.length, 1)
+  assert.equal(JSON.stringify(args[0]), "{}")
+  const calls = []
+  // DSH 0.3's generated remote client rejects a call with zero arguments.
+  const listBundles = async (...received) => {
+    calls.push(received)
+    if (received.length !== 1) throw new Error(`client api: pluginManager/listBundles expected 1 argument(s), got ${received.length}`)
+    return { ok: true, value: [{ name: "plug", version: "1.0.0", availability: "profile", installed: true, source: "^1.0.0" }] }
+  }
+  const response = await listBundles(...args)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].length, 1)
+  assert.equal(JSON.stringify(calls[0][0]), "{}")
+  const bundles = module.internals.installedBundles(module.internals.listFromResponse(response))
+  assert.deepEqual(Array.from(bundles, (item) => [item.name, item.version]), [["plug", "1.0.0"]])
+  assert.ok(SOURCE.includes("listBundles(...buildBundlesRequest())"), "hook uses the one-argument request builder")
+})
+
+test("the check button writes trigger through the settings remote and only polls after a successful save", async () => {
+  assert.ok(SOURCE.includes("persist(\"trigger\", trigger)"), "trigger is written through the settings remote")
+  assert.ok(!SOURCE.includes('set("trigger", Date.now())'), "no fire-and-forget trigger write")
+  assert.ok(SOURCE.includes("announceCheck()"), "a saved trigger announces the check")
+})

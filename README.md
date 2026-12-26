@@ -16,6 +16,7 @@
 - 只更新你勾选的包；本地 `link:` / `file:` 安装、锁定版本、报错的包一律跳过
 - 默认**不跨大版本**、**不装预发布**
 - 更新走 profile 里运行中的官方 `pluginManager`：profile 写锁、pnpm 执行、bundle 补丁校验、HMR 重载都由它负责；安装失败会把**旧版本装回去**
+- 遇到 `bundle-in-use`（插件正在使用）时：**有会话正在运行就绝不强制关闭**；确认没有运行中的会话后，通过管理器把该插件的行全部关闭 → 移除并安装新版本 → 把它的行重新打开。任何一步失败都会恢复旧版本并重新打开
 - 每次更新都记进**更新记录**：插件页里直接看「谁、从哪个版本、到哪个版本、什么时候、成没成」
 
 ## 安装
@@ -43,6 +44,13 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 
 > 注意：npm 上的 0.2.2 尚未包含本仓库的 Cordis 4 兼容修复；在 Cordis 4.2.1 上会激活失败。也可填其它 GitHub 地址或本地目录的绝对路径。
 
+### 本 fork 相对上游 0.2.2 的修复
+
+- **Cordis 4 兼容**：根上下文改读 `Symbol.for("cordis.root")`，不再读会抛 `cannot get property "root" without inject` 的 `ctx.root`。
+- **「立即检查」修复**：DSH 0.3 的远程 API `pluginManager.listBundles` 需要 1 个参数对象，之前传 0 个参数报 `expected 1 argument(s), got 0`，面板显示「读取已安装插件列表失败」。现改为 `listBundles({})`。
+- **手动检查可用**：点「立即检查」是明确的一次性检查/更新，即使定时总开关关着也会执行一次（定时任务仍遵守总开关）；按钮会等 `trigger` 写入成功后再轮询刷新。
+- **插件正在使用时智能停用重开**：参见下面「插件正在使用时的更新策略」。
+
 ## 配置：插件页里的面板
 
 插件 → **DSH 插件自动更新** → 详情页底部：
@@ -53,6 +61,24 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 - 不能更新的包会置灰并说明原因（本地安装 / 锁定版本 / 存在错误）
 
 改动即时生效，不需要重启。
+
+### 插件正在使用时的更新策略
+
+DSH 的 `pluginManager.removeBundle` 在某些插件仍被运行时配置（或会话）占用时会返回 `bundle-in-use`（插件面板显示「插件正在使用中」），并在返回失败前已把该 bundle 从 `dsh.profile.bundles` 撤回。
+
+本 fork 的处理顺序：
+
+1. 原始更新仍先走 `removeBundle` → `installBundle(新版本, { enabled: true })`，能正常更新就不做额外操作。
+2. 仅当移除失败且错误码恰为 `bundle-in-use` 时：
+   - 先恢复被错误撤回的 `dsh.profile.bundles` 选择，避免插件被静默停用；
+   - 读取 DSH 的 `agents` 服务（`ctx.get("agents").list()`），只把 `status === "running"` 的 agent 当作未结束的会话；
+   - **有运行中的会话**，或 `agents` 服务不存在/读取失败（无法确认没有会话）→ 放弃强制停止，记录失败原因（`... session(s) still running; plugin not force-stopped` 或 `running sessions cannot be checked; plugin not force-stopped`），插件保持可用；
+   - 确认没有运行中的会话 → 通过 `setPluginEnabled(entryId, false)` 关闭该 bundle 的全部 loader 行（按 `entryId` 优先、模块名兜底匹配，重装后 id 改变也能找回），再执行 `removeBundle` 与 `installBundle(新版本, { enabled: true })`，最后把它的行重新 `setPluginEnabled(..., true)` 打开；
+   - 关闭后、移除前会再检查一次会话状态，如果此时有会话启动则取消本次更新并重新打开；
+   - 移除或安装失败时重装旧版本并重新打开其行；若重开失败会在错误里明确写出，不会谎报成功。
+3. 日志新增 `force-stop` 事件（`disabled` / `updated-and-reenabled` / `reenable-failed`），决策里带 `forcedStop: true`；面板的更新记录会显示更新结果。
+
+注意：只停用自己的**行级开关**（`cordis.patch.yml` 的 `disabled` 配置由插件管理器写入），不结束进程、不中断会话、不改 pnpm store。
 
 ## 更新记录
 
@@ -95,8 +121,9 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 ## 开发
 
 ```bash
-node test/index.test.mjs    # 宿主半边：检查、更新循环、更新记录的去重与上限
-node test/client.test.mjs   # 渲染层：插槽注册、远端信封、置灰原因、记录接口
+node test/index.test.mjs    # 宿主半边：检查、更新循环、更新记录、会话保护、强制停用重开与回滚
+node test/client.test.mjs   # 渲染层：插槽注册、远端信封、listBundles 单参数调用、置灰原因、记录接口
+node test/history-route.test.mjs
 ```
 
 ## 协议
