@@ -70,7 +70,41 @@ Plugins → Install → paste the package name:
 - **Manual check works while the schedule is off**: pressing **Check now** is an
   explicit one-shot run (scheduled cycles still honour the main switch). The
   button waits for the `trigger` settings write to succeed before refreshing.
+- **`HMR transactions cannot be nested` fixed**: on DSH 0.3, settings writes
+  and `plugin-manager/changed` run inside an HMR transaction
+  (`hmr.runExclusive`); calling the plugin manager from that listener was
+  refused (`remove failed: operation-error — HMR transactions cannot be nested`).
+  Listeners, timers and the manual retry now start their work through
+  `hmr.executing.exit`, outside the transaction context. `plugin-manager/changed`
+  stays behind a short cooldown so our own install does not loop.
+- **Custom crontab + a master switch in the panel**: see "Scheduling: interval or crontab" below.
 - **Force stop and re-enable when a plugin is in use**: see below.
+
+### Scheduling: interval or crontab
+
+The panel's **Schedule mode** has two choices and applies immediately:
+
+- **Fixed interval (hours)** — `intervalHours`, six hours by default. The first
+  run is `initialDelayMinutes` (one minute by default) after start-up, then each
+  run waits the interval after the previous one finished. You can also drive
+  updates externally (Windows Task Scheduler / cron) instead.
+- **Custom crontab (5 fields)** — `minute hour day month weekday` in the host's
+  **local time** (parsed in-process; it does not need an OS cron daemon, so it
+  works on Windows too), for example `0 4 * * *` (daily 04:00), `0 */6 * * *` (every
+  six hours on the hour), `*/30 * * * *`, or `30 9 * * 1-5` (weekdays 09:30).
+  It accepts `*`, ranges (`1-5`), lists (`1,15`), steps (`*/15`, `5/10`) and
+  month / weekday names (`JAN`…`DEC`, `SUN`…`SAT`); Sunday is `0` or `7`.
+  When both day-of-month and weekday are restricted, either one matching fires
+  the run (Vixie cron rule); when one is `*`, the other decides.
+  The panel checks the syntax before saving, the `schedule` log event records
+  `mode: "cron"` and `nextAt`, and leaving the crontab blank returns to the interval.
+- **Enable automatic updates** — the master switch `enabled` (stored as on,
+  switchable in the panel). When off, scheduled cycles do not run; **Check now**
+  still runs one manual cycle. A crontab **replaces** `intervalHours` while set.
+
+> If you would rather trigger updates from the OS scheduler (crontab or Windows
+> Task Scheduler), turn the master switch off and drive a check yourself; the
+> panel's **Check now** always bypasses the switch for one cycle.
 
 ### Update policy for `bundle-in-use`
 
@@ -154,13 +188,15 @@ is switched.
   as it is
 - Registry or manager failures are logged and never interrupt the other packages
 - A host half needs an app restart; a renderer half is swapped by HMR
+- Update cycles always start outside any HMR transaction (`hmr.executing.exit`)
 
 ## Advanced
 
-Fields the panel leaves out (`intervalHours`, six hours by default,
-`initialDelayMinutes`, `maxUpdatesPerRun`, `dryRun`, `registry`, `timeoutMs`,
-`logPath`, `historyPath`, `historyLimit`) live in this bundle's `config` in the profile patch, or as an
-override in `~/.dsh/profiles/<profile>/cordis.patch.yml`. Those need a restart.
+The panel covers `enabled`, `intervalHours` and `cron`. Other fields
+(`initialDelayMinutes`, `maxUpdatesPerRun`, `dryRun`, `registry`, `timeoutMs`,
+`logPath`, `historyPath`, `historyLimit`) live in this bundle's `config` in the
+profile patch or as an override in `~/.dsh/profiles/<profile>/cordis.patch.yml`;
+editing the patch file needs a restart (panel edits apply immediately).
 
 ## Development
 
@@ -168,6 +204,9 @@ override in `~/.dsh/profiles/<profile>/cordis.patch.yml`. Those need a restart.
 node test/index.test.mjs    # host: checks, update cycle, history, session guard, force stop and rollback
 node test/client.test.mjs   # renderer: slots, remote envelopes, listBundles one-arg call, block reasons, history
 node test/history-route.test.mjs
+node test/schedule.test.mjs # crontab parsing and schedule planning
+node test/hmr.test.mjs      # HMR transaction context and runExclusive serialization
+node test/apply.test.mjs    # host apply wiring: manual check / manager change / schedule inside HMR
 ```
 
 

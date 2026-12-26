@@ -10,7 +10,9 @@ import z from "@deepseek-ai/schemastery"
 
 import { DEFAULTS, createUpdater, normalizeHistoryLimit, resolveSettings } from "./lib/plan.js"
 import { createHistoryRoute } from "./lib/history-route.js"
+import { runOutsideHmr } from "./lib/hmr.js"
 import { rootContextOf } from "./lib/root.js"
+import { POLL_MS, planDelay } from "./lib/schedule.js"
 
 export * from "./lib/plan.js"
 
@@ -34,6 +36,8 @@ export const Config = z.object({
   allowPrerelease: z.boolean().default(false).volatile(),
   dryRun: z.boolean().default(false).volatile(),
   intervalHours: z.number().default(6).volatile(),
+  /** Optional five-field crontab ("0 4 * * *"), host local time; replaces intervalHours while set. */
+  cron: z.string().default("").volatile(),
   initialDelayMinutes: z.number().default(1).volatile(),
   maxUpdatesPerRun: z.number().default(5).volatile(),
   registry: z.string().default("https://registry.npmjs.org").volatile(),
@@ -90,9 +94,14 @@ export function apply(ctx, rawConfig) {
     Object.fromEntries(Object.keys(DEFAULTS).map((key) => [key, pluck(live(), key)])),
   )
 
-  // A manual trigger that arrives while the first lookup of services is still
-  // initialising is launched once at the end of this function.
-  let pendingManual = false
+  /** The HMR service when this host has one; listeners below run inside its transactions. */
+  const hmrOf = () => {
+    try {
+      return ctx.get?.("hmr")
+    } catch {
+      return undefined
+    }
+  }
   const updater = createUpdater({
     readSettings: settingsOf,
     logPath: settingsOf().logPath,
@@ -140,40 +149,83 @@ export function apply(ctx, rawConfig) {
 
   /**
    * One timeout drives everything: when it fires the settings are read again,
-   * so switching the feature on takes effect without a restart (a disabled
-   * plugin wakes up once a minute to look).
+   * so switching the feature on takes effect without a restart. A disabled
+   * plugin, or one whose crontab cannot be parsed, wakes up once a minute to
+   * look for edited settings; an enabled one sleeps until its next due instant.
    */
   let timer
   let stopped = false
-  const POLL_MS = 60_000
+  /** Node clamps one timeout above this many milliseconds; longer waits re-arm on wake. */
+  const MAX_TIMER_MS = 2_147_483_647
+  /** A manual click that hits a cycle already in progress waits this long before trying again. */
+  const MANUAL_RETRY_MS = 750
+  const MAX_MANUAL_RETRIES = 80
+  let dueAt = 0
+  let firstCycle = true
+  let lastCycleFinishedAt = 0
+  let lastEnabled = settingsOf().enabled === true
   const arm = (delayMs) => {
     if (stopped) return
-    timer = setTimeout(fire, Math.max(1000, delayMs))
+    clearTimeout(timer)
+    const delay = Math.max(50, delayMs)
+    dueAt = Date.now() + delay
+    timer = setTimeout(fire, Math.min(delay, MAX_TIMER_MS))
     timer.unref?.()
   }
-  const fire = async () => {
+  /** Read the settings, write the plan to the log when asked, and arm the next wake-up. */
+  const resize = async (logSchedule) => {
     if (stopped) return
-    let enabled = false
-    let intervalMs = DEFAULTS.intervalHours * 3_600_000
+    const settings = settingsOf()
+    const enabledNow = settings.enabled === true
+    if (enabledNow && !lastEnabled) {
+      firstCycle = true
+    }
+    lastEnabled = enabledNow
+    const plan = planDelay(settings, Date.now(), { first: firstCycle, lastCycleFinishedAt })
+    if (logSchedule === true) {
+      await updater.log({
+        kind: "schedule",
+        enabled: enabledNow,
+        mode: plan.mode,
+        ...plan.cron === undefined ? {} : { cron: plan.cron },
+        ...plan.error === undefined ? {} : { error: plan.error },
+        ...plan.nextAt === undefined ? {} : { nextAt: plan.nextAt },
+        firstCheckMinutes: settings.initialDelayMinutes,
+        intervalHours: settings.intervalHours,
+      })
+    }
+    if (stopped) return
+    arm(plan.mode === "cron" || plan.mode === "interval" ? plan.delayMs : POLL_MS)
+  }
+  const runScheduledCycle = async () => {
+    if (stopped) return
     try {
-      const settings = settingsOf()
-      enabled = settings.enabled === true
-      intervalMs = Math.max(0.05, settings.intervalHours) * 3_600_000
-      if (enabled) await updater.runOnce()
+      // The timer may have been created inside a root context; start the
+      // manager work with HMR's transaction context cleared either way.
+      await runOutsideHmr(hmrOf(), () => updater.runOnce())
     } catch (error) {
       await updater.log({ kind: "cycle", error: String(error?.message ?? error) })
     }
-    arm(enabled ? intervalMs : POLL_MS)
+    firstCycle = false
+    lastCycleFinishedAt = Date.now()
+    lastEnabled = settingsOf().enabled === true
+    await resize(false)
+  }
+  const fire = async () => {
+    if (stopped) return
+    // Timers can fire a touch early, and a wait longer than Node's timeout
+    // limit was armed in slices: wait out whatever remains of the real due
+    // instant instead of recomputing a crontab that would skip this minute.
+    const now = Date.now()
+    if (now < dueAt) return arm(dueAt - now)
+    const settings = settingsOf()
+    if (settings.enabled !== true) return resize(false)
+    const plan = planDelay(settings, Date.now(), { first: firstCycle, lastCycleFinishedAt })
+    if (plan.mode !== "cron" && plan.mode !== "interval") return resize(false)
+    await runScheduledCycle()
   }
   const schedule = async () => {
-    const settings = settingsOf()
-    await updater.log({
-      kind: "schedule",
-      enabled: settings.enabled === true,
-      firstCheckMinutes: settings.initialDelayMinutes,
-      intervalHours: settings.intervalHours,
-    })
-    arm(Math.max(0, settings.initialDelayMinutes) * 60_000)
+    await resize(true)
   }
 
   ctx.effect(() => {
@@ -193,6 +245,29 @@ export function apply(ctx, rawConfig) {
     // The loader emits this one filtered to the edited plugin's own fiber, so it
     // must be heard here rather than on the root.
     let lastTrigger = settingsOf().trigger
+    let retryTimer
+    let retries = 0
+    const manualRun = (attempt = 0) => {
+      // Settings writes are committed through HMR; the manager call must start
+      // outside that transaction or HMR refuses to nest transactions.
+      const pending = Promise.resolve(runOutsideHmr(hmrOf(), () => updater.runOnce({ force: true, manual: true })))
+      pending.then((result) => {
+        // A click that lands while a cycle is already running (often the
+        // scheduled initial look) is retried for up to a minute instead of
+        // being lost; a real run starts as soon as the busy one finishes.
+        if (result?.skipped !== "busy" || stopped) {
+          retries = 0
+          return
+        }
+        if (attempt >= MAX_MANUAL_RETRIES) return
+        retries = attempt + 1
+        retryTimer = setTimeout(() => {
+          if (stopped) return
+          manualRun(attempt + 1)
+        }, MANUAL_RETRY_MS)
+        retryTimer.unref?.()
+      }).catch(() => {})
+    }
     const listener = (paths) => {
       const settings = settingsOf()
       // The panel's Check now button changes `trigger`. That is an explicit
@@ -202,12 +277,20 @@ export function apply(ctx, rawConfig) {
       const eventNamesTrigger = Array.isArray(paths) && paths.some((path) => Array.isArray(path) && path.at(-1) === "trigger")
       const manual = triggerChanged || eventNamesTrigger
       lastTrigger = settings.trigger
-      if (manual) pendingManual = true
-      void updater.runOnce({ force: true, manual }).catch(() => {})
+      if (manual) {
+        retries = 0
+        manualRun(0)
+        return
+      }
+      // Any other setting may change when the next look is due (the switch,
+      // the crontab, the interval or the first delay); re-plan instead of
+      // changing the installed package just because a policy was edited.
+      void resize(false).catch(() => {})
     }
     ctx.on?.("loader/volatile-update", listener)
     return () => {
       ctx.off?.("loader/volatile-update", listener)
+      clearTimeout(retryTimer)
     }
   }, "auto-update: settings changes")
 
@@ -221,23 +304,17 @@ export function apply(ctx, rawConfig) {
     // the root context lives under the global `Context.root` symbol instead.
     const host = rootContextOf(ctx)
     const listener = () => {
-      void updater.runOnce({ force: true }).catch(() => {})
+      // `plugin-manager/changed` is emitted from inside the manager's own HMR
+      // transaction; starting our cycle inside it makes removeBundle fail with
+      // "HMR transactions cannot be nested". Escape that transaction first.
+      const pending = runOutsideHmr(hmrOf(), () => updater.runOnce({ force: true }))
+      void pending.catch(() => {})
     }
     host.on?.("plugin-manager/changed", listener)
     return () => {
       host.off?.("plugin-manager/changed", listener)
     }
   }, "auto-update: manager changes")
-
-  // A click that landed while the effects above were still being installed
-  // could have found a first cycle busy with initialisation; retry it once the
-  // plugin is fully mounted (a running cycle ignores the overlapping request).
-  if (pendingManual) {
-    pendingManual = false
-    setTimeout(() => {
-      void updater.runOnce({ force: true, manual: true }).catch(() => {})
-    }, 0)
-  }
 
   void updater.log({ kind: "plugin-started", pid: process.pid, platform: process.platform }).catch(() => {})
 }

@@ -325,3 +325,42 @@ test("the check button writes trigger through the settings remote and only polls
   assert.ok(!SOURCE.includes('set("trigger", Date.now())'), "no fire-and-forget trigger write")
   assert.ok(SOURCE.includes("announceCheck()"), "a saved trigger announces the check")
 })
+
+test("the panel parses a crontab the same way the host does, and rejects bad fields", async () => {
+  const { module } = load()
+  const after = new Date(2026, 11, 26, 12, 52, 30)
+  // The client runs in its own VM realm, so compare instants rather than Date prototypes.
+  const instant = (expression) => module.internals.cronNext(expression, after).getTime()
+  assert.equal(instant("*/15 * * * *"), new Date(2026, 11, 26, 13, 0).getTime())
+  assert.equal(instant("0 4 * * *"), new Date(2026, 11, 27, 4, 0).getTime())
+  assert.equal(instant("30 9 * * 1-5"), new Date(2026, 11, 28, 9, 30).getTime())
+  assert.equal(instant("0 8 1 * 1"), new Date(2026, 11, 28, 8, 0).getTime())
+  assert.throws(() => module.internals.cronNext("0 4 * *", after), /5 fields/)
+  assert.throws(() => module.internals.cronNext("61 4 * * *", after), /minute 61/)
+  assert.throws(() => module.internals.cronNext("0 4 * * FUNDAY", after), /weekday/)
+  assert.equal(module.internals.cronNext("0 0 31 2 *", after), null)
+})
+
+test("the schedule section offers the enable switch, interval, crontab, and the manual check", async () => {
+  for (const needle of [
+    '"data-auto-update-enabled": true',
+    'set("enabled", event.target.checked === true)',
+    '"data-auto-update-save-cron": true',
+    'persist("cron", expression)',
+    '"data-auto-update-save-interval": true',
+    'persist("intervalHours", hours)',
+    'data-auto-update-check',
+  ]) assert.ok(SOURCE.includes(needle), `panel source should contain ${needle}`)
+  const { zh, en } = extractDicts()
+  for (const key of ["enabled", "scheduleMode", "scheduleInterval", "scheduleCron", "cronExpr", "cronHint", "cronInvalid", "cronSaved", "intervalSaved", "invalidInterval", "save"]) {
+    assert.equal(typeof zh[key], "string", `zh dictionary has ${key}`)
+    assert.equal(typeof en[key], "string", `en dictionary has ${key}`)
+  }
+})
+
+/** Pull the two dictionaries out of the client source without executing it. */
+function extractDicts() {
+  const start = SOURCE.indexOf("const DICTS = ") + "const DICTS = ".length
+  const end = SOURCE.indexOf("\n    /** A dependency value", start)
+  return vm.runInNewContext(`(${SOURCE.slice(start, end).replace(/,\s*$/, "")})`)
+}

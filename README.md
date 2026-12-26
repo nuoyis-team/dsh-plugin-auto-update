@@ -49,6 +49,8 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 - **Cordis 4 兼容**：根上下文改读 `Symbol.for("cordis.root")`，不再读会抛 `cannot get property "root" without inject` 的 `ctx.root`。
 - **「立即检查」修复**：DSH 0.3 的远程 API `pluginManager.listBundles` 需要 1 个参数对象，之前传 0 个参数报 `expected 1 argument(s), got 0`，面板显示「读取已安装插件列表失败」。现改为 `listBundles({})`。
 - **手动检查可用**：点「立即检查」是明确的一次性检查/更新，即使定时总开关关着也会执行一次（定时任务仍遵守总开关）；按钮会等 `trigger` 写入成功后再轮询刷新。
+- **修复 `HMR transactions cannot be nested`**：在 DSH 0.3 上，设置写入和 `plugin-manager/changed` 都发生在 HMR 事务（`hmr.runExclusive`）内部；监听器在这里直接调用管理器会被 HMR 拒绝（`remove failed: operation-error — HMR transactions cannot be nested`）。现在监听器、定时器和手动重试都先经 `hmr.executing.exit` 脱离 HMR 事务上下文，再启动更新周期；`plugin-manager/changed` 仍受冷却保护，不会因我们自己安装触发死循环。
+- **自定义 crontab + 面板开关**：面板新增「启用自动更新」开关、定时方式和 crontab 输入框，详见下面「定时：固定间隔或 crontab」。
 - **插件正在使用时智能停用重开**：参见下面「插件正在使用时的更新策略」。
 
 ## 配置：插件页里的面板
@@ -61,6 +63,24 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 - 不能更新的包会置灰并说明原因（本地安装 / 锁定版本 / 存在错误）
 
 改动即时生效，不需要重启。
+
+### 定时：固定间隔或 crontab
+
+面板「定时方式」可以选两种，改完即时生效（不用重启）：
+
+- **固定间隔（小时）**：`intervalHours`，默认 6 小时。首次检查在启动后 `initialDelayMinutes`（默认 1 分钟），之后每次按上一轮结束时间顺延；也可以用外部调度（Windows 计划任务 / cron）而不是内置定时。
+- **自定义 crontab（5 段）**：按**本机时间**的五段式 `分 时 日 月 周`（内置解析器，不依赖系统 crontab 服务；Windows 上 DSH 运行时同样可用），例如：
+  - `0 4 * * *` —— 每天 04:00
+  - `0 */6 * * *` —— 每 6 小时整点（00:00、06:00、12:00、18:00）
+  - `*/30 * * * *` —— 每 30 分钟
+  - `30 9 * * 1-5` —— 工作日 09:30
+  - 支持 `*`、范围 `1-5`、列表 `1,15`、步长 `*/15` / `5/10`，以及 `JAN`…`DEC`、`SUN`…`SAT` 名称；周日可写 `0` 或 `7`。
+  - 当「日」和「周」都不是 `*` 时，按 Vixie cron 规则两者满足其一即触发；其中一个为 `*` 时由另一个决定。
+  - 输入框会先在面板做语法校验，非法表达式不会写入；保存后日志 `schedule` 事件会记录 `mode:"cron"` 与 `nextAt`。crontab 为空表示回到固定间隔。
+- **启用自动更新** 是定时总开关 `enabled`（默认保存为开，可在面板关闭）；关闭时定时任务不运行，但「立即检查」仍会手动执行一次。
+- 设了 crontab 后它**替代** `intervalHours`；两者不同时生效。
+
+> 手动 / 外部触发：如果更愿意用系统定时器（例如 crontab 或 Windows 计划任务）而不是让 DSH 内置定时，可以关闭面板里的「启用自动更新」再按需要点「立即检查」；内置「立即检查」会绕过总开关执行一次。
 
 ### 插件正在使用时的更新策略
 
@@ -113,10 +133,11 @@ DSH 的 `pluginManager.removeBundle` 在某些插件仍被运行时配置（或�
 - 随 DSH 自带的 bundle 不动；不修改你的其它配置
 - 网络或插件管理器出错只记录，不中断其它包
 - 宿主半边更新后需要重启应用；渲染层由 HMR 直接换掉
+- 更新周期总是从 HMR 事务之外启动（`hmr.executing.exit`），不会嵌套事务；需要重启才能加载新代码
 
 ## 高级配置
 
-面板没覆盖的字段（`intervalHours` 默认 6 小时、`initialDelayMinutes`、`maxUpdatesPerRun`、`dryRun`、`registry`、`timeoutMs`、`logPath`、`historyPath`、`historyLimit`）写在 profile patch 的 `config` 里，或覆盖 `~/.dsh/profiles/<profile>/cordis.patch.yml` 的同一行。改完需要重启。
+面板已覆盖 `enabled`、`intervalHours`、`cron`；其余字段（`initialDelayMinutes`、`maxUpdatesPerRun`、`dryRun`、`registry`、`timeoutMs`、`logPath`、`historyPath`、`historyLimit`）写在 profile patch 的 `config` 里，或覆盖 `~/.dsh/profiles/<profile>/cordis.patch.yml` 的同一行。直接改 patch 文件需要重启（面板里的改动即时生效）。
 
 ## 开发
 
@@ -124,6 +145,9 @@ DSH 的 `pluginManager.removeBundle` 在某些插件仍被运行时配置（或�
 node test/index.test.mjs    # 宿主半边：检查、更新循环、更新记录、会话保护、强制停用重开与回滚
 node test/client.test.mjs   # 渲染层：插槽注册、远端信封、listBundles 单参数调用、置灰原因、记录接口
 node test/history-route.test.mjs
+node test/schedule.test.mjs # crontab 解析与定时规划
+node test/hmr.test.mjs      # HMR 事务上下文与 runExclusive 串行
+node test/apply.test.mjs    # 宿主 apply 接线：事务内触发手动检查/管理变更/定时
 ```
 
 ## 协议

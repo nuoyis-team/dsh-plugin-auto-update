@@ -21,6 +21,9 @@
         allowPrerelease: false
         dryRun: false
         intervalHours: 6
+        # Optional 5-field crontab in the host's local time (e.g. "0 4 * * *").
+        # While non-empty it replaces intervalHours; leave empty to use the interval.
+        cron: ''
         initialDelayMinutes: 1
         maxUpdatesPerRun: 5
         registry: 'https://registry.npmjs.org'
