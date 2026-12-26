@@ -25,14 +25,34 @@ plugin page and tick the plugins that may upgrade themselves.
 
 ## Install
 
+> **This repository (nuoyis fork)** carries a **Cordis 4 compatibility fix** on top of v0.2.2:
+> upstream reached the root context through `ctx.root`, which throws
+> `cannot get property "root" without inject` on DSH Desktop 0.3.0-rc.5
+> (`@deepseek-ai/cordis` 4.2.1) and kept the whole plugin from activating. This
+> fork reads Cordis's root-context symbol `Context.root` (`Symbol.for("cordis.root")`)
+> instead, with a regression test.
+
+### From this repository (includes the fix)
+
+Plugins → Install → paste this repository's URL:
+
+```
+https://github.com/nuoyis/dsh-plugin-auto-update
+```
+
+Restart DSH afterwards: a host half only loads on a fresh generation. A plugin
+installed from Git is not updated by the auto-updater itself; reinstall the same
+repository URL when you want a newer commit.
+
+### From npm (upstream original)
+
 Plugins → Install → paste the package name:
 
 ```
 @chendaleiq/dsh-plugin-auto-update
 ```
 
-Restart DSH afterwards: a host half only loads on a fresh generation. The GitHub
-address and an absolute local directory work the same way.
+> Note: 0.2.2 on npm does not include this repository's Cordis 4 fix and fails to activate on Cordis 4.2.1. Another GitHub address or an absolute local directory also works.
 
 ## Settings: a panel on the plugin's page
 

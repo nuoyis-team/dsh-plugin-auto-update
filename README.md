@@ -20,13 +20,28 @@
 
 ## 安装
 
+> **本仓库（nuoyis fork）** 在 v0.2.2 基础上带了 **Cordis 4 兼容修复**：上游用 `ctx.root` 取根上下文，在 DSH Desktop 0.3.0-rc.5（`@deepseek-ai/cordis` 4.2.1）上会抛
+> `cannot get property "root" without inject`，导致整条插件无法激活。本仓库改为读取 Cordis 的根上下文符号 `Context.root`（`Symbol.for("cordis.root")`），并补齐了回归测试。
+
+### 从本仓库安装（含兼容修复）
+
+插件页 → 安装 → 粘贴本仓库地址：
+
+```
+https://github.com/nuoyis/dsh-plugin-auto-update
+```
+
+装完**重启 DSH**（宿主半边需要新代际才加载）。从 Git 来源安装的插件不会被自动更新，更新时把本仓库地址重新安装一次即可。
+
+### 从 npm 安装（上游原版）
+
 插件页 → 安装 → 填包名：
 
 ```
 @chendaleiq/dsh-plugin-auto-update
 ```
 
-装完**重启 DSH**（宿主半边需要新代际才加载）。也可以填 GitHub 地址或本地目录的绝对路径。
+> 注意：npm 上的 0.2.2 尚未包含本仓库的 Cordis 4 兼容修复；在 Cordis 4.2.1 上会激活失败。也可填其它 GitHub 地址或本地目录的绝对路径。
 
 ## 配置：插件页里的面板
 

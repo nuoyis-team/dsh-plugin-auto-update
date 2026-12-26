@@ -10,6 +10,7 @@ import z from "@deepseek-ai/schemastery"
 
 import { DEFAULTS, createUpdater, normalizeHistoryLimit, resolveSettings } from "./lib/plan.js"
 import { createHistoryRoute } from "./lib/history-route.js"
+import { rootContextOf } from "./lib/root.js"
 
 export * from "./lib/plan.js"
 
@@ -193,7 +194,10 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => {
     // The manager emits on its own context, which bubbles to the root — not to
     // a sibling row. Listen on the root so a management change is noticed.
-    const host = ctx.root ?? ctx
+    // `ctx.root` is not an injectable service on Cordis 4's strict context
+    // proxy (reading it throws `cannot get property "root" without inject`);
+    // the root context lives under the global `Context.root` symbol instead.
+    const host = rootContextOf(ctx)
     const listener = () => {
       void updater.runOnce({ force: true }).catch(() => {})
     }

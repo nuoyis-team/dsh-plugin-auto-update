@@ -28,6 +28,7 @@ import {
   resolveSettings,
   selectCandidates,
 } from "../lib/plan.js"
+import { ROOT, rootContextOf } from "../lib/root.js"
 
 test("versions parse and compare", () => {
   assert.deepEqual(parseVersion("1.2.3"), { major: 1, minor: 2, patch: 3, prerelease: "" })
@@ -408,4 +409,25 @@ test("a generic refusal keeps the manager's own diagnostic", async () => {
   assert.equal(result.decisions[0].action, "failed")
   assert.match(result.decisions[0].reason, /operation-error/)
   assert.match(result.decisions[0].reason, /ERR_PNPM_FETCH_404/)
+})
+
+test("the root context is found under Cordis 4's global root symbol", () => {
+  const root = { name: "root" }
+  // A strict context throws for every property that is not an injected service,
+  // the way Cordis 4's proxy does for `ctx.root`.
+  const strict = new Proxy({}, {
+    get(_target, property) {
+      if (property === ROOT) return root
+      throw new Error(`cannot get property "${String(property)}" without inject`)
+    },
+  })
+  assert.equal(ROOT, Symbol.for("cordis.root"))
+  assert.throws(() => strict.root, /without inject/)
+  assert.equal(rootContextOf(strict), root)
+})
+
+test("a context without the root symbol falls back to itself", () => {
+  const ctx = { events: {} }
+  assert.equal(rootContextOf(ctx), ctx)
+  assert.equal(rootContextOf(null), null)
 })
