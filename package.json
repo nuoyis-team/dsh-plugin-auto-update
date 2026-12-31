@@ -32,7 +32,7 @@
     "test/smoke-web.mjs"
   ],
   "scripts": {
-    "test": "node test/index.test.mjs && node test/client.test.mjs && node test/history-route.test.mjs && node test/schedule.test.mjs && node test/hmr.test.mjs && node test/apply.test.mjs",
+    "test": "node test/index.test.mjs && node test/client.test.mjs && node test/history-route.test.mjs && node test/schedule.test.mjs && node test/hmr.test.mjs && node test/apply.test.mjs && node test/journal.test.mjs",
     "smoke": "node test/smoke-web.mjs"
   },
   "dsh": {

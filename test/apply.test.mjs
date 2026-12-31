@@ -11,7 +11,7 @@
 
 import assert from "node:assert/strict"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { mkdtemp, readFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { register } from "node:module"
@@ -21,6 +21,7 @@ import test from "node:test"
 // plugin entry the way the app loader does.
 register("./support/schemastery-loader.mjs", import.meta.url)
 const { apply, Config } = await import("../index.js")
+const { journalPathFor, newUpdateRecord, readJournal, writeJournal } = await import("../lib/journal.js")
 
 /** The relevant parts of DSH's HMR transaction queue. */
 function fakeHmr() {
@@ -89,7 +90,7 @@ async function mount(options = {}) {
   })
   const manager = {
     listBundles: guarded("listBundles", async () => [
-      { name: "plug", version: versionOf(), availability: "profile", installed: true, source: "^1.0.0" },
+      { name: "plug", version: versionOf(), availability: "profile", installed: true, enabled: options.selected ?? true, source: "^1.0.0", rows: options.rows ?? [] },
     ]),
     removeBundle: guarded("removeBundle", async () => {
       // The real manager emits this from inside its own transaction, before returning.
@@ -101,6 +102,10 @@ async function mount(options = {}) {
       const at = spec.lastIndexOf("@")
       installed = at > 0 ? spec.slice(at + 1) : spec
       return { application: "applied", changed: true }
+    }),
+    setBundleEnabled: guarded("setBundleEnabled", async (name, enabled) => {
+      root.emit("plugin-manager/changed", { reason: "enable" })
+      return { application: "applied", changed: true, enabled }
     }),
   }
   const settingsRow = {
@@ -115,6 +120,7 @@ async function mount(options = {}) {
       if (name === "pluginManager") return manager
       if (name === "hmr") return options.hmr
       if (name === "settings") return { describe: () => [settingsRow] }
+      if (name === "profileContext") return options.profileDir === undefined ? undefined : { dir: options.profileDir }
       return undefined
     },
     on: events.on,
@@ -139,7 +145,7 @@ async function mount(options = {}) {
   const dispose = () => {
     for (const cleanup of cleanups.reverse()) cleanup()
   }
-  return { dir, logPath, historyPath, values, hmr, root, calls, settingsRow, listeners, dispose }
+  return { dir, logPath, historyPath, values, hmr, root, calls, settingsRow, listeners, dispose, profileDir: options.profileDir }
 }
 
 async function logEntries(path) {
@@ -381,5 +387,31 @@ test("only the currently mounted instance reacts after an HMR reload", async () 
     globalThis.fetch = realFetch
     first.dispose()
     second.dispose()
+  }
+})
+
+test("mount schedules a one-shot crash recovery after startup when the profile directory is known", async () => {
+  const profileDir = await mkdtemp(join(tmpdir(), "dsh-auto-update-apply-profile-"))
+  const manifest = {
+    name: "dsh-profile-desktop",
+    private: true,
+    dependencies: { plug: "^1.0.0" },
+    dsh: { profile: { bundles: ["@deepseek-ai/dsh-base"] } },
+  }
+  await writeFile(join(profileDir, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8")
+  await mkdir(join(profileDir, "node_modules", "plug"), { recursive: true })
+  await writeFile(join(profileDir, "node_modules", "plug", "package.json"), JSON.stringify({ name: "plug", version: "1.0.0" }), "utf8")
+  const original = { dependencies: { plug: "^1.0.0" }, dsh: { profile: { bundles: ["@deepseek-ai/dsh-base", "plug"] } } }
+  await writeJournal(journalPathFor(profileDir), newUpdateRecord({ name: "plug", version: "1.0.0", enabled: true }, "1.2.0", original))
+  const world = await mount({ profileDir, hmr: fakeHmr(), selected: false, config: { initialDelayMinutes: 60 } })
+  try {
+    // The recovery timer is 1.2s after mount; the timed cycle is 60 minutes away.
+    assert.equal(await waitFor(() => world.calls.some((call) => call[0] === "setBundleEnabled" && call[1] === "plug" && call[2] === true), 3000), true)
+    assert.equal(await readJournal(journalPathFor(profileDir)), null, "journal cleared after the startup recovery")
+    const recovery = (await logEntries(world.logPath)).find((entry) => entry.kind === "recovery")
+    assert.equal(recovery.action, "repair-selection")
+    assert.equal(recovery.ok, true)
+  } finally {
+    world.dispose()
   }
 })

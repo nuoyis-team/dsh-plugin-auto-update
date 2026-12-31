@@ -51,6 +51,7 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 - **手动检查可用**：点「立即检查」是明确的一次性检查/更新，即使定时总开关关着也会执行一次（定时任务仍遵守总开关）；按钮会等 `trigger` 写入成功后再轮询刷新。
 - **修复 `HMR transactions cannot be nested`**：在 DSH 0.3 上，设置写入和 `plugin-manager/changed` 都发生在 HMR 事务（`hmr.runExclusive`）内部；监听器在这里直接调用管理器会被 HMR 拒绝（`remove failed: operation-error — HMR transactions cannot be nested`）。现在定时器和手动重试都先经 `hmr.executing.exit` 脱离 HMR 事务上下文，再启动更新周期。
 - **不再跟随 `plugin-manager/changed` 自动补跑（修复与插件市场并发抢装）**：旧版对任何管理变更都强制跑一轮更新，导致插件市场（`dshmarket`）正在更新同一个包时，本插件也发起 `removeBundle`/`installBundle`，两边互相覆盖版本，更新记录还会虚报版本。现在只有定时器和面板「立即检查」会启动更新周期；别的插件或市场做的安装、卸载、更新完全留给操作者自己。`plugin-manager/changed` 监听器已整体移除（定时器和手动触发仍用 `hmr.executing.exit` 脱离 HMR 事务）。
+- **升级被意外中断后可自动恢复（崩溃安全）**：`removeBundle` 会先取消 bundle 选择再 `pnpm remove`，`installBundle` 则先 `pnpm add` 再重新选择；若进程在两步之间被关闭/崩溃/强杀，DSH 的异常恢复代码不会运行，重启后会看到插件被取消选择（关闭）甚至包已卸载。现在每次更新前会把意图原子写入 `<profile>/auto-update-journal.json`（原版本、目标版本、原 bundle 选择、强制停用的行）；启动后约 1.2 秒（以及每轮更新周期开始前）会读回 `package.json` 的实际选择、依赖声明和 `node_modules` 里的实际版本：目标版本已装上就补选并完成，旧版本还在就恢复选择，包缺失就按原版本重装，强制停用过的行会重新启用；若发现是第三方已装入的其他版本，只修复选择、不覆盖别人的版本。恢复动作写入日志 `kind:"recovery"`。`<profile>` 默认为 `~/.dsh/profiles/desktop`。
 - **更新结果如实读取磁盘版本**：`installBundle` 返回 `applied` 后不再直接当作成功，而是用管理器读回当前实际安装的版本；读回版本与目标版本不一致（或读不到）就记为失败并写明「install reported success but … is X on disk, not Y」，不再写入 `updated`。`already-installed` 等拒绝也正确记为失败。回滚是否成功同样以实际读回为准：回滚调用被拒或读回版本不对时 `rolledBack: false` 并在原因里写 `rollback failed: …`，不再无条件声称已回滚。日志/历史的决策新增 `observedVersion`（实际读回的版本）。
 - **失败原因可读（不再被 pnpm 进度日志淹没）**：以前 `operation-error` 只取 `diagnostic` 的前 200 个字符，全是 `Progress:` / `? Verifying …` 进度行，真正的错误（如 `[EPERM] EPERM: operation not permitted, rename '…package.json…' -> '…package.json'`、`ERR_PNPM_*`）被截掉。现在先挑出错误行、去掉进度/警告等噪声再截断到 400 字符，日志与更新记录都能直接看到真实原因。
 - **保存失败不再只显示 `settings/rejected`**：面板把宿主返回的 `code`、`message`、命名空间（及 `cause`）一起显示（例如 `settings/rejected: Config field "cron" is not volatile [auto-update]`），并改用 `configForms` 表单快照里的 revision 做写入栅栏、冲突时刷新镜像重试一次、成功后把返回的命名空间视图合并进共享镜像。注意：`settings/rejected` 是宿主对所有非冲突写入异常的通用包装，真实原因在 message 里；若宿主没给 message 只给 code，面板会提示「写入被宿主拒绝，请在宿主日志查看原因」，不再显示无意义的 `refused`。
@@ -160,7 +161,8 @@ node test/client.test.mjs   # 渲染层：插槽注册、远端信封、listBund
 node test/history-route.test.mjs
 node test/schedule.test.mjs # crontab 解析与定时规划
 node test/hmr.test.mjs      # HMR 事务上下文与 runExclusive 串行
-node test/apply.test.mjs    # 宿主 apply 接线：事务内触发手动检查/管理变更/定时
+node test/apply.test.mjs    # 宿主 apply 接线：手动检查 / 不再响应管理变更 / 定时 / 启动恢复
+node test/journal.test.mjs  # 崩溃恢复日志：各中断阶段、重装、强制停用行、写前落盘
 ```
 
 ## 协议

@@ -101,9 +101,19 @@ export function apply(ctx, rawConfig) {
       return undefined
     }
   }
+  /** The profile directory, when this host exposes it, for the crash-recovery journal. */
+  const profileDir = (() => {
+    try {
+      const profile = ctx.get?.("profileContext")
+      return typeof profile?.dir === "string" && profile.dir !== "" ? profile.dir : undefined
+    } catch {
+      return undefined
+    }
+  })()
   const updater = createUpdater({
     readSettings: settingsOf,
     logPath: settingsOf().logPath,
+    profileDir,
     manager: () => {
       try {
         return ctx.get?.("pluginManager")
@@ -237,6 +247,21 @@ export function apply(ctx, rawConfig) {
       clearTimeout(timer)
     }
   }, "auto-update: schedule")
+
+  // Recover an update that was interrupted by a process exit (crash, forced
+  // kill, closed window): journal.js wrote the intent before removeBundle, so
+  // now restore the bundle selection / reinstall the previous version / finish
+  // the target selection. Run after startup settles, outside any HMR transaction;
+  // runOnce also calls recovery before each cycle.
+  ctx.effect(() => {
+    if (profileDir === undefined) return () => {}
+    const recoveryTimer = setTimeout(() => {
+      if (stopped) return
+      void runOutsideHmr(hmrOf(), () => updater.recover()).catch(() => {})
+    }, 1200)
+    recoveryTimer.unref?.()
+    return () => clearTimeout(recoveryTimer)
+  }, "auto-update: crash recovery")
 
   // A settings edit is the only event that starts update work outside the
   // timer. `plugin-manager/changed` is deliberately NOT a trigger: DSH's own

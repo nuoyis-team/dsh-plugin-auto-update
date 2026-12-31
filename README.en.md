@@ -84,6 +84,21 @@ Plugins → Install → paste the package name:
   timer and the panel's **Check now** are now the only entry points; installs,
   removals and updates done elsewhere belong to whoever made them. The
   `plugin-manager/changed` listener is gone entirely.
+- **Crash-safe update recovery**: `removeBundle` first deselects the bundle and
+  then runs `pnpm remove`; `installBundle` runs `pnpm add` before selecting the
+  bundle again. If the process is closed, crashes or is killed between those
+  steps, the manager's in-process catch path never runs, so the next start can
+  show the bundle deselected (off) or even with its package removed. Every
+  update now atomically writes its intent to `<profile>/auto-update-journal.json`
+  (old version, target version, previous bundle selection, forced-stop rows).
+  About 1.2 s after startup, and before every update cycle, the plugin reads the
+  actual `package.json` selection, declared dependency and `node_modules`
+  version: if the target is installed it selects it and finishes; if the old
+  version is present it restores selection; if the package is missing it
+  reinstalls the old version; rows disabled by force-stop are re-enabled. If a
+  third party installed some other version meanwhile, only selection is
+  repaired and that version is never overwritten. Recovery is logged as
+  `kind:"recovery"`. Default `<profile>` is `~/.dsh/profiles/desktop`.
 - **Update results are read back from disk**: after `installBundle` answers
   `applied`, the updater asks the manager for the installed version again. A
   mismatch (or no readable version) is recorded as `failed` with
@@ -238,7 +253,8 @@ node test/client.test.mjs   # renderer: slots, remote envelopes, listBundles one
 node test/history-route.test.mjs
 node test/schedule.test.mjs # crontab parsing and schedule planning
 node test/hmr.test.mjs      # HMR transaction context and runExclusive serialization
-node test/apply.test.mjs    # host apply wiring: manual check / no manager-change trigger / schedule inside HMR
+node test/apply.test.mjs    # host apply wiring: manual check / no manager-change trigger / schedule inside HMR / startup recovery
+node test/journal.test.mjs   # crash-recovery journal: every interrupted state, reinstall, forced-stop rows, write-ahead
 ```
 
 
