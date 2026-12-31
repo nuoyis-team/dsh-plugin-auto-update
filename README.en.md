@@ -84,8 +84,8 @@ Plugins → Install → paste the package name:
   timer and the panel's **Check now** are now the only entry points; installs,
   removals and updates done elsewhere belong to whoever made them. The
   `plugin-manager/changed` listener is gone entirely.
-- **Sidebar quick window + settings page + Update now (0.3.1)**: a new
-  "Auto update" entry in the left sidebar (order 25, with a badge counting
+- **Sidebar quick window + settings page + Update now + entry placement (0.4.0)**:
+  a new "Auto update" entry in the left sidebar (order 25, with a badge counting
   available updates) opens a quick panel; **Settings → Auto update** shows the
   same quick panel on top of the full settings form and update history. The
   quick panel reports "N update(s) available / all plugins are up to date / check
@@ -94,10 +94,15 @@ Plugins → Install → paste the package name:
   (`GET /dsh-plugin-auto-update/status?force=1`). The new host route
   `GET /dsh-plugin-auto-update/status` only queries the npm registry and never
   installs; it caches for 60 seconds unless `?force=1`, and reports `busy` while
-  a cycle runs. **Close sidebar** only closes the open quick panel and returns
-  to the conversation (`layout.selectPanel(null)`); the sidebar entry icon stays
-  in place and clicking it again reopens the panel, with no trip through
-  Settings. The settings page has no sidebar hide/reopen switch anymore.
+  a cycle runs. The top of the settings page adds an MCP-Connector-style
+  collapsible **Entry placement** card (`entryLocation`): **Both** (default) /
+  **Sidebar only** / **Settings only**, always keeping at least one entry, with a
+  status line, **Reset** and **Open Auto update** buttons (sidebar-only hides the
+  settings open button; settings-only hides the sidebar icon and the open button
+  switches to the quick panel). **Close sidebar** only closes the open quick panel
+  and returns to the conversation (`layout.selectPanel(null)`); the sidebar entry
+  icon stays in place (unless placement is Settings only) and clicking it again
+  reopens the panel.
 - **Crash-safe update recovery**: `removeBundle` first deselects the bundle and
   then runs `pnpm remove`; `installBundle` runs `pnpm add` before selecting the
   bundle again. If the process is closed, crashes or is killed between those
@@ -220,9 +225,24 @@ Edits apply immediately; no restart.
     conversation (`layout.selectPanel(null)`); the "Auto update" sidebar entry
     stays in place and clicking it again reopens the panel, with no need to open
     Settings.
-- **Settings entry**: **Settings → Auto update** (order 45) contains the same
-  quick panel, the full settings form and the update history, so the plugin
-  detail page is no longer the only place to configure it.
+- **Settings entry**: **Settings → Auto update** (order 45) contains the Entry
+  placement card, the same quick panel, the full settings form and the update
+  history, so the plugin detail page is no longer the only place to configure it.
+- **Entry placement card** (modelled on the MCP Connector card):
+  - Header "Auto update" + "Control where the entry appears and how it opens.",
+    click to collapse/expand.
+  - **Entry placement**: **Both** (default, `both`: sidebar icon + settings open
+    button), **Sidebar only** (`sidebar`: sidebar icon only, no settings open
+    button), **Settings only** (`settings`: sidebar icon hidden, reachable via
+    the settings open button). At least one entry always stays; unknown stored
+    values fall back to `both`.
+  - Footer status: "The sidebar shortcut is visible." or "The shortcut is
+    hidden. You can still open Auto update from here.", plus read-only / saving
+    / save-failed states.
+  - **Reset** restores `both` (disabled when already default); **Open Auto
+    update** closes Settings and shows the quick panel.
+  - The volatile config field `entryLocation` (`both | sidebar | settings`,
+    default `both`) applies live.
 - On read-only deployments or when the settings service is unavailable the
   buttons are disabled with an explanation; a failed write shows the host's full
   `code + message`.

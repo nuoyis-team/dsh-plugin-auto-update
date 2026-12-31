@@ -8,7 +8,14 @@
 
 import z from "@deepseek-ai/schemastery"
 
-import { DEFAULTS, createUpdater, normalizeHistoryLimit, resolveSettings } from "./lib/plan.js"
+import {
+  DEFAULTS,
+  DEFAULT_ENTRY_LOCATION,
+  ENTRY_LOCATIONS,
+  createUpdater,
+  normalizeHistoryLimit,
+  resolveSettings,
+} from "./lib/plan.js"
 import { createHistoryRoute } from "./lib/history-route.js"
 import { createStatusRoute } from "./lib/status-route.js"
 import { runOutsideHmr } from "./lib/hmr.js"
@@ -31,6 +38,11 @@ const STATUS_ROUTE = "/dsh-plugin-auto-update/status"
 /** Settings the plugin page edits; every field is volatile, so edits apply live. */
 export const Config = z.object({
   enabled: z.boolean().default(true).volatile(),
+  /** Entry placement: "both" (sidebar + settings quick-open), "sidebar" only, or "settings" only. */
+  entryLocation: z
+    .union(ENTRY_LOCATIONS.map((location) => z.const(location)))
+    .default(DEFAULT_ENTRY_LOCATION)
+    .volatile(),
   /** Bumped by the panel's check-now button; a write alone starts a cycle. */
   trigger: z.number().default(0).volatile(),
   packages: z.array(z.string()).default(["*"]).volatile(),

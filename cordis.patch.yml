@@ -13,6 +13,10 @@
         # Off by default: updates start only after the user enables the switch
         # in the plugin panel (matching what README.md documents).
         enabled: false
+        # Where the quick panel can be opened: both | sidebar | settings.
+        # At least one entry always stays; "settings" hides the sidebar icon
+        # but keeps the "打开插件自动更新" button in Settings.
+        entryLocation: both
         trigger: 0
         # ["*"] = every registry-installed bundle; or name the packages.
         packages:

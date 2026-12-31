@@ -14,6 +14,8 @@ export const z = {
   number: () => field("number", []),
   string: () => field("string", []),
   array: (item) => field("array", [item]),
+  union: (items) => field("union", items),
+  const: (value) => field("const", [value]),
   object: (shape) => ({ kind: "object", shape, defaultValue: undefined, default(value) { this.defaultValue = value; return this }, volatile() { return this } }),
 }
 

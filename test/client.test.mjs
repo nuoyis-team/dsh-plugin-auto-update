@@ -82,6 +82,7 @@ function load(options = {}) {
       return () => {}
     },
     configForms: { get: () => form, describe: options.mirror },
+    get: options.get,
     remote: options.remote ?? { pluginManager: { listBundles: async () => [] } },
     slots: {
       inject: (name, register) => {
@@ -122,19 +123,59 @@ test("plugin detail sections, sidebar quick panel and settings section register"
   for (const entry of registered) assert.equal(typeof entry.component, "function")
 })
 
-test("the sidebar entry stays registered; closing the panel is a layout action, not a setting", () => {
-  const { registered } = load()
+test("entryLocation gates the sidebar entry while the main panel stays registered", () => {
+  let snapshot = { status: "ready", writable: true, value: { enabled: true, entryLocation: "both" } }
+  const listeners = new Set()
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    set: async () => true,
+    dispose: async () => {},
+  }
+  const selections = []
+  const layout = {
+    panelInfo: { getSnapshot: () => ({ activePanelId: "auto-update" }) },
+    selectPanel: (id) => selections.push(id),
+  }
+  const { registered, module } = load({ form, get: (name) => (name === "layout" ? layout : undefined) })
+  assert.deepEqual(registered.map((entry) => entry.options.name), [
+    "plugins.detail.section",
+    "plugins.detail.section",
+    "main",
+    "sidebar.panellist",
+    "settings.section",
+    "settings.section.icon",
+  ])
   const main = registered.find((entry) => entry.options.name === "main")
-  const row = registered.find((entry) => entry.options.name === "sidebar.panellist")
-  const panel = main.component({})
-  // Closing is handled by the layout service only; no settings field gates the entry.
-  assert.ok(SOURCE.includes('onClick: closeSidebar'))
-  assert.ok(SOURCE.includes('current.selectPanel(null)'))
-  assert.ok(!SOURCE.includes('showSidebar'))
-  assert.ok(!SOURCE.includes('data-auto-update-show-sidebar'))
-  assert.equal(typeof panel, "object")
-  assert.equal(row.options.id, "auto-update")
-  assert.equal(row.options.order, 25)
+  const firstRow = registered.find((entry) => entry.options.name === "sidebar.panellist")
+  assert.equal(firstRow.options.id, "auto-update")
+  assert.equal(firstRow.options.order, 25)
+  // "settings" hides the sidebar icon (leaving our active panel first) but keeps main.
+  snapshot = { ...snapshot, value: { ...snapshot.value, entryLocation: "settings" } }
+  for (const listener of [...listeners]) listener()
+  assert.equal(firstRow.disposed, true)
+  assert.equal(main.disposed, false)
+  assert.deepEqual(selections, [null])
+  assert.equal(registered.filter((entry) => entry.options.name === "sidebar.panellist" && entry.disposed === false).length, 0)
+  // "sidebar" and an unknown value (normalized to "both") both register the row again.
+  snapshot = { ...snapshot, value: { ...snapshot.value, entryLocation: "sidebar" } }
+  for (const listener of [...listeners]) listener()
+  assert.equal(registered.filter((entry) => entry.options.name === "sidebar.panellist" && entry.disposed === false).length, 1)
+  snapshot = { ...snapshot, value: { ...snapshot.value, entryLocation: "nonsense" } }
+  for (const listener of [...listeners]) listener()
+  assert.equal(registered.filter((entry) => entry.options.name === "sidebar.panellist" && entry.disposed === false).length, 1)
+  assert.equal(module.internals.normalizeEntryLocation("settings"), "settings")
+  assert.equal(module.internals.normalizeEntryLocation("sidebar"), "sidebar")
+  assert.equal(module.internals.normalizeEntryLocation("nonsense"), "both")
+  assert.equal(module.internals.normalizeEntryLocation(undefined), "both")
+  // The close button stays a pure layout action.
+  assert.ok(SOURCE.includes("onClick: closeSidebar"))
+  assert.ok(SOURCE.includes("current.selectPanel(null)"))
+  assert.ok(!SOURCE.includes("showSidebar"))
+  assert.equal(typeof main.component({}), "object")
 })
 
 test("loading twice does not throw on a missing document body", () => {
@@ -522,7 +563,8 @@ test("the status reader parses updates and errors and sends force only when aske
 test("the sidebar quick panel and settings section offer update now and close without settings", () => {
   for (const needle of [
     'ctx.slots.inject("sidebar.panellist"',
-    'name: "main", key: PANEL_ID',
+    'name: "main"',
+    'key: PANEL_ID',
     'ctx.slots.inject("settings.section"',
     'ctx.slots.inject("settings.section.icon"',
     '"data-auto-update-update-now": true',
@@ -531,10 +573,18 @@ test("the sidebar quick panel and settings section offer update now and close wi
     'onClick: closeSidebar',
     'current.selectPanel(null)',
     'label: () => t("navTitle")',
+    '"data-auto-update-entry": location',
+    '"data-auto-update-entry-option": option.value',
+    '"data-auto-update-entry-state": true',
+    '"data-auto-update-entry-reset": true',
+    '"data-auto-update-entry-open": true',
+    'writeEntryLocation',
+    'applySidebarEntry(next)',
+    'openQuickPanel(close)',
     "runUpdateNow",
     "quickStore.markUpdating()",
   ]) assert.ok(SOURCE.includes(needle), `client source should contain ${needle}`)
-  for (const forbidden of ["showSidebar", "sidebarToggle", "sidebarHidden", "moreInSettings", "open settings", "打开设置"]) {
+  for (const forbidden of ["showSidebar", "sidebarToggle", "sidebarHidden", "moreInSettings", "open settings"]) {
     assert.ok(!SOURCE.includes(forbidden), `client source should not mention ${forbidden}`)
   }
   const { zh, en } = extractDicts()
@@ -542,12 +592,21 @@ test("the sidebar quick panel and settings section offer update now and close wi
     "navTitle", "quickIntro", "quickTitle", "checkingUpdates", "updatesFound", "upToDate",
     "updatesFailed", "checkedAt", "someErrors", "updateNow", "updatingNow", "recheck",
     "closeSidebar", "closeSidebarHint", "sidebarEntryTitle",
+    "entryTitle", "entryDesc", "entryLocation", "entryLocationHint", "entryBoth", "entrySidebarOnly",
+    "entrySettingsOnly", "entryVisible", "entryHidden", "entryReadOnly", "entrySaving", "entryFailed",
+    "entryReset", "entryOpen", "entryExpand", "entryCollapse",
   ]) {
     assert.equal(typeof zh[key], "string", `zh dictionary has ${key}`)
     assert.equal(typeof en[key], "string", `en dictionary has ${key}`)
   }
   assert.match(zh.closeSidebarHint, /返回会话/)
   assert.doesNotMatch(zh.closeSidebarHint, /设置/)
+  assert.equal(zh.entryBoth, "两边显示")
+  assert.equal(zh.entrySidebarOnly, "仅侧边栏")
+  assert.equal(zh.entrySettingsOnly, "仅设置")
+  assert.equal(zh.entryLocationHint, "至少保留一处入口，避免面板变得无法打开。")
+  assert.equal(zh.entryReset, "恢复默认")
+  assert.equal(zh.entryOpen, "打开插件自动更新")
 })
 
 test("routeUrls resolves the status route and its query against the page base and origin", () => {

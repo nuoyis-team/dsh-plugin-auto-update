@@ -870,3 +870,11 @@ test("checkUpdates reports busy during a cycle and reflects the updated version 
   assert.equal(after.current, 1)
 })
 
+
+test("entryLocation defaults to both and rejects unknown stored values", () => {
+  assert.equal(resolveSettings({}).entryLocation, "both")
+  assert.equal(resolveSettings({ entryLocation: "sidebar" }).entryLocation, "sidebar")
+  assert.equal(resolveSettings({ entryLocation: "settings" }).entryLocation, "settings")
+  assert.equal(resolveSettings({ entryLocation: "elsewhere" }).entryLocation, "both")
+  assert.equal(resolveSettings({ entryLocation: 1 }).entryLocation, "both")
+})
