@@ -560,7 +560,7 @@ test("the status reader parses updates and errors and sends force only when aske
   )
 })
 
-test("the sidebar quick panel and settings section offer update now and close without settings", () => {
+test("the sidebar panel and settings section share the same content except the entry-card primary button", () => {
   for (const needle of [
     'ctx.slots.inject("sidebar.panellist"',
     'name: "main"',
@@ -569,7 +569,8 @@ test("the sidebar quick panel and settings section offer update now and close wi
     'ctx.slots.inject("settings.section.icon"',
     '"data-auto-update-update-now": true',
     '"data-auto-update-recheck": true',
-    '"data-auto-update-close-sidebar": true',
+    '"data-auto-update-entry-close": true',
+    '"data-auto-update-entry-open": true',
     'onClick: closeSidebar',
     'current.selectPanel(null)',
     'label: () => t("navTitle")',
@@ -577,13 +578,18 @@ test("the sidebar quick panel and settings section offer update now and close wi
     '"data-auto-update-entry-option": option.value',
     '"data-auto-update-entry-state": true',
     '"data-auto-update-entry-reset": true',
-    '"data-auto-update-entry-open": true',
     'writeEntryLocation',
     'applySidebarEntry(next)',
     'openQuickPanel(close)',
+    'jsx(AutoUpdateEntryCard, { variant: "panel" })',
+    'jsx(AutoUpdateEntryCard, { variant: "settings", close: ownerProps?.close })',
+    'jsx(AutoUpdateQuickPanel, { variant: "panel" })',
+    'jsx(AutoUpdateQuickPanel, { variant: "settings" })',
     "runUpdateNow",
     "quickStore.markUpdating()",
   ]) assert.ok(SOURCE.includes(needle), `client source should contain ${needle}`)
+  assert.equal(SOURCE.split("jsx(AutoUpdateSection, { alwaysShow: true })").length - 1, 2, "both windows render the full settings form")
+  assert.equal(SOURCE.split("jsx(AutoUpdateHistorySection, { alwaysShow: true })").length - 1, 2, "both windows render the update history")
   for (const forbidden of ["showSidebar", "sidebarToggle", "sidebarHidden", "moreInSettings", "open settings"]) {
     assert.ok(!SOURCE.includes(forbidden), `client source should not mention ${forbidden}`)
   }

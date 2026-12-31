@@ -84,25 +84,26 @@ Plugins → Install → paste the package name:
   timer and the panel's **Check now** are now the only entry points; installs,
   removals and updates done elsewhere belong to whoever made them. The
   `plugin-manager/changed` listener is gone entirely.
-- **Sidebar quick window + settings page + Update now + entry placement (0.4.0)**:
+- **Sidebar window + settings entry share the same content + Update now + entry placement (0.4.1)**:
   a new "Auto update" entry in the left sidebar (order 25, with a badge counting
-  available updates) opens a quick panel; **Settings → Auto update** shows the
-  same quick panel on top of the full settings form and update history. The
-  quick panel reports "N update(s) available / all plugins are up to date / check
-  failed", lists `old → new`, and offers **Update now** (writes `trigger` to run
-  one manual cycle, even with the schedule switch off) and **Recheck**
-  (`GET /dsh-plugin-auto-update/status?force=1`). The new host route
-  `GET /dsh-plugin-auto-update/status` only queries the npm registry and never
-  installs; it caches for 60 seconds unless `?force=1`, and reports `busy` while
-  a cycle runs. The top of the settings page adds an MCP-Connector-style
-  collapsible **Entry placement** card (`entryLocation`): **Both** (default) /
-  **Sidebar only** / **Settings only**, always keeping at least one entry, with a
-  status line, **Reset** and **Open Auto update** buttons (sidebar-only hides the
-  settings open button; settings-only hides the sidebar icon and the open button
-  switches to the quick panel). **Close sidebar** only closes the open quick panel
-  and returns to the conversation (`layout.selectPanel(null)`); the sidebar entry
-  icon stays in place (unless placement is Settings only) and clicking it again
-  reopens the panel.
+  available updates) opens a main panel showing exactly the same full content as
+  **Settings → Auto update**: entry placement card, quick update (Update
+  now/Recheck), the full settings form and update history. The only difference is
+  the entry card's primary button: the sidebar panel shows **Close sidebar**
+  (closes the panel and returns to the conversation via
+  `layout.selectPanel(null)`, sidebar icon stays), while Settings shows **Open
+  Auto update** (closes Settings and switches to the quick panel; hidden for
+  sidebar-only). The quick section reports "N update(s) available / all plugins
+  are up to date / check failed", lists `old → new`, and offers **Update now**
+  (writes `trigger` to run one manual cycle, even with the schedule switch off)
+  and **Recheck** (`GET /dsh-plugin-auto-update/status?force=1`). The new host
+  route `GET /dsh-plugin-auto-update/status` only queries the npm registry and
+  never installs; it caches for 60 seconds unless `?force=1`, and reports `busy`
+  while a cycle runs. The MCP-Connector-style collapsible **Entry placement**
+  card (`entryLocation`) offers **Both** (default) / **Sidebar only** / **Settings
+  only**, always keeping at least one entry, with a status line and **Reset**;
+  settings-only hides the sidebar icon and reaches the panel via the settings
+  open button.
 - **Crash-safe update recovery**: `removeBundle` first deselects the bundle and
   then runs `pnpm remove`; `installBundle` runs `pnpm add` before selecting the
   bundle again. If the process is closed, crashes or is killed between those
@@ -211,23 +212,27 @@ Edits apply immediately; no restart.
 
 ### Sidebar quick window and settings entry
 
-- **Sidebar entry**: the "Auto update" icon below the sidebar entries opens
-  the quick window; while updates are available a badge on the icon shows the
-  count (up to `99+`).
-- **Quick window**: shows checking / N updates available / up to date / check
+- **Sidebar entry**: the "Auto update" icon below the sidebar entries opens the
+  main panel; while updates are available a badge on the icon shows the count
+  (up to `99+`).
+- **Sidebar panel and Settings page show the same content**: both render the
+  Entry placement card → Quick update → full settings form (enable switch,
+  schedule/crontab, version policy, plugin list, Check now) → update history,
+  using the exact same components. Only the entry card's primary button differs:
+  **Close sidebar** in the sidebar panel (closes the panel and returns to the
+  conversation via `layout.selectPanel(null)`; the sidebar icon stays and reopens
+  it) versus **Open Auto update** in Settings (closes Settings and switches to
+  the quick panel; hidden for sidebar-only).
+- **Quick update** shows checking / N updates available / up to date / check
   failed, the last check time, the `old → new` list, and the number of failed
   registry lookups (hover for reasons).
   - **Update now** writes `trigger` so the host runs one manual cycle at once
     (even with the scheduled switch off), disables the button while updating,
     polls the status route and refreshes the list and history when the cycle ends.
   - **Recheck** bypasses the host's 60-second cache and asks the registry again.
-  - **Close sidebar** closes only the open quick panel and switches back to the
-    conversation (`layout.selectPanel(null)`); the "Auto update" sidebar entry
-    stays in place and clicking it again reopens the panel, with no need to open
-    Settings.
-- **Settings entry**: **Settings → Auto update** (order 45) contains the Entry
-  placement card, the same quick panel, the full settings form and the update
-  history, so the plugin detail page is no longer the only place to configure it.
+- **Settings entry**: **Settings → Auto update** (order 45) contains the same
+  entry card, quick update, full settings form and update history, so the plugin
+  detail page is no longer the only place to configure it.
 - **Entry placement card** (modelled on the MCP Connector card):
   - Header "Auto update" + "Control where the entry appears and how it opens.",
     click to collapse/expand.
@@ -239,8 +244,11 @@ Edits apply immediately; no restart.
   - Footer status: "The sidebar shortcut is visible." or "The shortcut is
     hidden. You can still open Auto update from here.", plus read-only / saving
     / save-failed states.
-  - **Reset** restores `both` (disabled when already default); **Open Auto
-    update** closes Settings and shows the quick panel.
+  - **Reset** restores `both` (disabled when already default). The primary button
+    is **Open Auto update** in Settings (closes Settings and shows the quick
+    panel; hidden for sidebar-only) and **Close sidebar** in the sidebar main
+    panel (closes the panel and returns to the conversation). Everything else in
+    the two windows is identical.
   - The volatile config field `entryLocation` (`both | sidebar | settings`,
     default `both`) applies live.
 - On read-only deployments or when the settings service is unavailable the
