@@ -10,6 +10,7 @@ import z from "@deepseek-ai/schemastery"
 
 import { DEFAULTS, createUpdater, normalizeHistoryLimit, resolveSettings } from "./lib/plan.js"
 import { createHistoryRoute } from "./lib/history-route.js"
+import { createStatusRoute } from "./lib/status-route.js"
 import { runOutsideHmr } from "./lib/hmr.js"
 import { POLL_MS, planDelay } from "./lib/schedule.js"
 
@@ -24,10 +25,14 @@ const NAMESPACE = "auto-update"
  * (`dsh-plugin-auto-update/history`) against its own base.
  */
 const HISTORY_ROUTE = "/dsh-plugin-auto-update/history"
+/** Route the quick sidebar/settings panels read available updates from. */
+const STATUS_ROUTE = "/dsh-plugin-auto-update/status"
 
 /** Settings the plugin page edits; every field is volatile, so edits apply live. */
 export const Config = z.object({
   enabled: z.boolean().default(true).volatile(),
+  /** Whether the sidebar quick entry/window is shown; "close sidebar" writes false. */
+  showSidebar: z.boolean().default(true).volatile(),
   /** Bumped by the panel's check-now button; a write alone starts a cycle. */
   trigger: z.number().default(0).volatile(),
   packages: z.array(z.string()).default(["*"]).volatile(),
@@ -154,6 +159,16 @@ export function apply(ctx, rawConfig) {
       path: HISTORY_ROUTE,
       handler,
     }), "auto-update: history route")
+    // The sidebar/settings quick panels ask this route whether an update is
+    // available; it only reads the registry and never installs anything.
+    const statusHandler = createStatusRoute({
+      readStatus: (options) => updater.checkUpdates(options),
+    })
+    child.effect(() => child.webServer.register({
+      kind: "exact",
+      path: STATUS_ROUTE,
+      handler: statusHandler,
+    }), "auto-update: status route")
   })
 
   /**

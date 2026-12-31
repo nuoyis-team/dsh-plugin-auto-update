@@ -1,6 +1,6 @@
 {
   "name": "@chendaleiq/dsh-plugin-auto-update",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Automatic updates for the plugin bundles you choose in DeepSeek Harness, per package, through the plugin manager",
   "license": "MIT",
   "type": "module",
@@ -32,7 +32,7 @@
     "test/smoke-web.mjs"
   ],
   "scripts": {
-    "test": "node test/index.test.mjs && node test/client.test.mjs && node test/history-route.test.mjs && node test/schedule.test.mjs && node test/hmr.test.mjs && node test/apply.test.mjs && node test/journal.test.mjs",
+    "test": "node test/index.test.mjs && node test/client.test.mjs && node test/history-route.test.mjs && node test/status-route.test.mjs && node test/schedule.test.mjs && node test/hmr.test.mjs && node test/apply.test.mjs && node test/journal.test.mjs",
     "smoke": "node test/smoke-web.mjs"
   },
   "dsh": {

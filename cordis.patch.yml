@@ -13,6 +13,9 @@
         # Off by default: updates start only after the user enables the switch
         # in the plugin panel (matching what README.md documents).
         enabled: false
+        # Show the quick entry in the sidebar; the panel's "关闭侧栏" writes false
+        # and Settings → 插件自动更新 can turn it back on.
+        showSidebar: true
         trigger: 0
         # ["*"] = every registry-installed bundle; or name the packages.
         packages:

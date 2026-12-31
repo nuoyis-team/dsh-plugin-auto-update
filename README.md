@@ -57,6 +57,7 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 - **保存失败不再只显示 `settings/rejected`**：面板把宿主返回的 `code`、`message`、命名空间（及 `cause`）一起显示（例如 `settings/rejected: Config field "cron" is not volatile [auto-update]`），并改用 `configForms` 表单快照里的 revision 做写入栅栏、冲突时刷新镜像重试一次、成功后把返回的命名空间视图合并进共享镜像。注意：`settings/rejected` 是宿主对所有非冲突写入异常的通用包装，真实原因在 message 里；若宿主没给 message 只给 code，面板会提示「写入被宿主拒绝，请在宿主日志查看原因」，不再显示无意义的 `refused`。
 - **自定义 crontab + 面板开关**：面板新增「启用自动更新」开关、定时方式和 crontab 输入框，详见下面「定时：固定间隔或 crontab」。
 - **插件正在使用时智能停用重开**：参见下面「插件正在使用时的更新策略」。
+- **侧栏快捷窗口 + 设置入口 + 立即更新（0.3.0）**：左侧栏新增「插件自动更新」入口（order 25，图标带可用更新数量角标），点开是快捷面板；**设置 → 插件自动更新** 也有同一快捷面板，并嵌入完整配置与更新记录。快捷面板显示「发现 N 个可用更新 / 所有插件都已是最新版本」及可更新包列表，提供**立即更新**（写 `trigger` 触发一次手动更新，定时开关关着也执行）、**重新检查**（`GET /dsh-plugin-auto-update/status?force=1`）。更新状态由宿主新路由 `GET /dsh-plugin-auto-update/status` 提供：只查 npm 注册表、不安装，默认缓存 60 秒，带 `?force=1` 强制重查；查询期间返回当前更新周期是否 `busy`。侧栏面板的**关闭侧栏**按钮写入 `showSidebar:false` 并移除侧栏入口（若当前正停在该面板则先切回会话）；设置页的「在侧栏显示快捷窗口」开关可重新打开（`showSidebar` 为 volatile 布尔字段，默认 `true`）。
 
 ## 配置：插件页里的面板
 
@@ -68,6 +69,16 @@ https://github.com/nuoyis/dsh-plugin-auto-update
 - 不能更新的包会置灰并说明原因（本地安装 / 锁定版本 / 存在错误）
 
 改动即时生效，不需要重启。
+
+### 侧栏快捷窗口与设置入口
+
+- **侧栏入口**：左侧栏「插件」列表下方的「插件自动更新」图标，点击打开快捷窗口；有可用更新时图标右上角显示数量角标（最多显示 `99+`）。
+- **快捷窗口**：显示正在检查 / 发现 N 个可用更新 / 所有插件已是最新 / 检查失败等状态、上次检查时间、可更新包的 `旧版本 → 新版本` 列表，以及检查失败数量（悬停看原因）。
+  - **立即更新**：与「立即检查」相同，写入 `trigger` 让宿主立即跑一轮更新（即使「启用自动更新」定时开关关着也会执行一次）；更新期间按钮禁用并轮询状态，完成后自动刷新列表与更新记录。
+  - **重新检查**：忽略宿主 60 秒缓存，重新向 npm 注册表查询。
+  - **关闭侧栏**：把 `showSidebar` 写为 `false`，移除侧栏入口和快捷页面（停在当前页会切回会话）。之后可在 **设置 → 插件自动更新** 的「在侧栏显示快捷窗口」重新勾选打开。
+- **设置入口**：**设置 → 插件自动更新**（order 45）包含同一快捷面板、侧栏显示开关、完整配置表单（启用、定时、升级范围、插件列表）和更新记录，不再需要先进插件详情页。
+- 只读或设置服务不可用时按钮会禁用并说明原因；写入失败会显示宿主返回的完整 `code + message`。
 
 ### 定时：固定间隔或 crontab
 
@@ -118,6 +129,8 @@ DSH 的 `pluginManager.removeBundle` 在某些插件仍被运行时配置（或�
 数据存在 `~/.dsh/plugin-auto-update-history.json`，最多保留 200 条（`historyLimit` 可改）。面板通过宿主半边提供的
 `GET /dsh-plugin-auto-update/history` 读取，删除走同一个地址的 `DELETE`；没有 web server 的部署（headless）里这块会提示接口不可用，记录仍写进日志。
 
+快捷面板的更新状态来自 `GET /dsh-plugin-auto-update/status`（可加 `?force=1` 跳过 60 秒缓存）：返回 `{ ok, checkedAt, updates: [{ name, installed, latest }], errors: [{ name, reason }], candidates, current, busy, enabled, dryRun }`，只读取注册表与已装列表，不会安装或卸载任何插件。
+
 ## 语言
 
 跟随 DSH 的语言设置：默认中文，切英文后插件页和面板文案同步变英文。
@@ -159,6 +172,7 @@ DSH 的 `pluginManager.removeBundle` 在某些插件仍被运行时配置（或�
 node test/index.test.mjs    # 宿主半边：检查、更新循环、更新记录、会话保护、强制停用重开与回滚
 node test/client.test.mjs   # 渲染层：插槽注册、远端信封、listBundles 单参数调用、置灰原因、记录接口
 node test/history-route.test.mjs
+node test/status-route.test.mjs # 快捷面板的更新状态接口：force、405、空响应、500
 node test/schedule.test.mjs # crontab 解析与定时规划
 node test/hmr.test.mjs      # HMR 事务上下文与 runExclusive 串行
 node test/apply.test.mjs    # 宿主 apply 接线：手动检查 / 不再响应管理变更 / 定时 / 启动恢复

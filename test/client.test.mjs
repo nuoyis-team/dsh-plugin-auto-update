@@ -89,8 +89,11 @@ function load(options = {}) {
         return () => {}
       },
       register: (options, component) => {
-        registered.push({ options, component })
-        return () => {}
+        const entry = { options, component, disposed: false }
+        registered.push(entry)
+        return () => {
+          entry.disposed = true
+        }
       },
     },
   }
@@ -98,15 +101,57 @@ function load(options = {}) {
   return { registered, module, disposers, form }
 }
 
-test("both sections register on the plugin detail page", () => {
+test("plugin detail sections, sidebar quick panel and settings section register", () => {
   const { registered, module } = load()
   assert.deepEqual(Array.from(module.inject), ["slots", "locale", "configForms", "remote", "remote.pluginManager", "remote.settings"])
-  assert.deepEqual(registered.map((entry) => entry.options.id), ["auto-update", "auto-update-history"])
-  assert.deepEqual(registered.map((entry) => entry.options.order), [40, 50])
-  for (const entry of registered) {
-    assert.equal(entry.options.name, "plugins.detail.section")
-    assert.equal(typeof entry.component, "function")
+  assert.deepEqual(
+    registered.map((entry) => [entry.options.name, entry.options.id ?? entry.options.key]),
+    [
+      ["plugins.detail.section", "auto-update"],
+      ["plugins.detail.section", "auto-update-history"],
+      ["main", "auto-update"],
+      ["sidebar.panellist", "auto-update"],
+      ["settings.section", "auto-update"],
+      ["settings.section.icon", "auto-update"],
+    ],
+  )
+  const detail = registered.filter((entry) => entry.options.name === "plugins.detail.section")
+  assert.deepEqual(detail.map((entry) => entry.options.order), [40, 50])
+  assert.equal(registered.find((entry) => entry.options.name === "sidebar.panellist").options.order, 25)
+  assert.equal(registered.find((entry) => entry.options.name === "settings.section").options.order, 45)
+  for (const entry of registered) assert.equal(typeof entry.component, "function")
+})
+
+test("showSidebar false keeps the sidebar row and main panel unregistered until the setting turns back on", () => {
+  let snapshot = { status: "ready", writable: true, value: { enabled: true, showSidebar: false } }
+  const listeners = new Set()
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    set: async () => true,
+    dispose: async () => {},
   }
+  const { registered } = load({ form })
+  assert.deepEqual(
+    registered.map((entry) => entry.options.name),
+    ["plugins.detail.section", "plugins.detail.section", "settings.section", "settings.section.icon"],
+  )
+  snapshot = { ...snapshot, value: { ...snapshot.value, showSidebar: true } }
+  for (const listener of [...listeners]) listener()
+  assert.deepEqual(
+    registered.map((entry) => entry.options.name),
+    ["plugins.detail.section", "plugins.detail.section", "settings.section", "settings.section.icon", "main", "sidebar.panellist"],
+  )
+  const firstMain = registered.find((entry) => entry.options.name === "main")
+  const firstRow = registered.find((entry) => entry.options.name === "sidebar.panellist")
+  snapshot = { ...snapshot, value: { ...snapshot.value, showSidebar: false } }
+  for (const listener of [...listeners]) listener()
+  assert.equal(firstMain.disposed, true)
+  assert.equal(firstRow.disposed, true)
+  assert.equal(registered.filter((entry) => entry.options.name === "main" && entry.disposed === false).length, 0)
 })
 
 test("loading twice does not throw on a missing document body", () => {
@@ -454,3 +499,78 @@ function extractDicts() {
   const end = SOURCE.indexOf("\n    /** A dependency value", start)
   return vm.runInNewContext(`(${SOURCE.slice(start, end).replace(/,\s*$/, "")})`)
 }
+
+test("the status reader parses updates and errors and sends force only when asked", async () => {
+  const { module } = load()
+  const seen = []
+  const fetchImpl = async (url) => {
+    seen.push(url)
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        checkedAt: "2026-12-31T10:00:00.000Z",
+        updates: [{ name: "a", installed: "1.0.0", latest: "1.1.0" }, { name: "broken-entry" }],
+        errors: [{ name: "b", reason: "HTTP 503" }, { name: "broken-error" }],
+        candidates: 3,
+        current: 1,
+        busy: true,
+        enabled: true,
+        dryRun: false,
+      }),
+    }
+  }
+  const forced = await module.internals.readRemoteStatus({ fetchImpl, base: "http://127.0.0.1:60098/", force: true })
+  assert.equal(seen[0], "http://127.0.0.1:60098/dsh-plugin-auto-update/status?force=1")
+  assert.deepEqual(Array.from(forced.updates, (item) => [item.name, item.installed, item.latest]), [["a", "1.0.0", "1.1.0"]])
+  assert.deepEqual(Array.from(forced.errors, (item) => item.name), ["b"])
+  assert.equal(forced.busy, true)
+  assert.equal(forced.enabled, true)
+  assert.equal(forced.candidates, 3)
+  const plain = await module.internals.readRemoteStatus({ fetchImpl, base: "http://127.0.0.1:60098/" })
+  assert.equal(seen[1], "http://127.0.0.1:60098/dsh-plugin-auto-update/status")
+  assert.equal(plain.busy, true)
+  await assert.rejects(
+    module.internals.readRemoteStatus({ fetchImpl: async () => ({ ok: true, json: async () => ({ ok: false, error: "registry unavailable" }) }), base: "http://h/" }),
+    /registry unavailable/,
+  )
+})
+
+test("the sidebar quick panel and settings section offer update now, hide and reopen", () => {
+  for (const needle of [
+    'ctx.slots.inject("sidebar.panellist"',
+    'name: "main", key: PANEL_ID',
+    'ctx.slots.inject("settings.section"',
+    'ctx.slots.inject("settings.section.icon"',
+    '"data-auto-update-update-now": true',
+    '"data-auto-update-recheck": true',
+    '"data-auto-update-close-sidebar": true',
+    '"data-auto-update-show-sidebar": true',
+    'persistField(form, ctx.remote, mirror, NAMESPACE, "showSidebar", visible',
+    "runUpdateNow",
+    "quickStore.markUpdating()",
+    "snapshot?.value?.showSidebar !== false",
+    "applySidebarVisibility(visible)",
+  ]) assert.ok(SOURCE.includes(needle), `client source should contain ${needle}`)
+  const { zh, en } = extractDicts()
+  for (const key of [
+    "navTitle", "quickIntro", "quickTitle", "checkingUpdates", "updatesFound", "upToDate",
+    "updatesFailed", "checkedAt", "someErrors", "updateNow", "updatingNow", "recheck",
+    "closeSidebar", "closeSidebarHint", "sidebarToggle", "sidebarHidden", "moreInSettings", "sidebarEntryTitle",
+  ]) {
+    assert.equal(typeof zh[key], "string", `zh dictionary has ${key}`)
+    assert.equal(typeof en[key], "string", `en dictionary has ${key}`)
+  }
+})
+
+test("routeUrls resolves the status route and its query against the page base and origin", () => {
+  const { module } = load()
+  const { routeUrls } = module.internals
+  assert.deepEqual(Array.from(routeUrls("dsh-plugin-auto-update/status", "http://127.0.0.1:60098/", "http://127.0.0.1:60098", "?force=1")), [
+    "http://127.0.0.1:60098/dsh-plugin-auto-update/status?force=1",
+  ])
+  assert.deepEqual(Array.from(routeUrls("dsh-plugin-auto-update/status", "dsh-app://app/", "http://127.0.0.1:60098", "?force=1")), [
+    "dsh-app://app/dsh-plugin-auto-update/status?force=1",
+    "http://127.0.0.1:60098/dsh-plugin-auto-update/status?force=1",
+  ])
+})

@@ -84,6 +84,20 @@ Plugins → Install → paste the package name:
   timer and the panel's **Check now** are now the only entry points; installs,
   removals and updates done elsewhere belong to whoever made them. The
   `plugin-manager/changed` listener is gone entirely.
+- **Sidebar quick window + settings page + Update now (0.3.0)**: a new
+  "Auto update" entry in the left sidebar (order 25, with a badge counting
+  available updates) opens a quick panel; **Settings → Auto update** shows the
+  same quick panel on top of the full settings form and update history. The
+  quick panel reports "N update(s) available / all plugins are up to date / check
+  failed", lists `old → new`, and offers **Update now** (writes `trigger` to run
+  one manual cycle, even with the schedule switch off) and **Recheck**
+  (`GET /dsh-plugin-auto-update/status?force=1`). The new host route
+  `GET /dsh-plugin-auto-update/status` only queries the npm registry and never
+  installs; it caches for 60 seconds unless `?force=1`, and reports `busy` while
+  a cycle runs. **Hide from sidebar** writes `showSidebar:false` and removes the
+  sidebar entry (leaving our main panel first if it was active); the settings
+  page's "Show the quick window in the sidebar" switch turns it back on
+  (`showSidebar` is a volatile boolean, default `true`).
 - **Crash-safe update recovery**: `removeBundle` first deselects the bundle and
   then runs `pnpm remove`; `installBundle` runs `pnpm add` before selecting the
   bundle again. If the process is closed, crashes or is killed between those
@@ -190,6 +204,29 @@ Plugins → **DSH Plugin Auto Update**, at the bottom of the detail page:
 
 Edits apply immediately; no restart.
 
+### Sidebar quick window and settings entry
+
+- **Sidebar entry**: the "Auto update" icon below the sidebar entries opens
+  the quick window; while updates are available a badge on the icon shows the
+  count (up to `99+`).
+- **Quick window**: shows checking / N updates available / up to date / check
+  failed, the last check time, the `old → new` list, and the number of failed
+  registry lookups (hover for reasons).
+  - **Update now** writes `trigger` so the host runs one manual cycle at once
+    (even with the scheduled switch off), disables the button while updating,
+    polls the status route and refreshes the list and history when the cycle ends.
+  - **Recheck** bypasses the host's 60-second cache and asks the registry again.
+  - **Hide from sidebar** writes `showSidebar:false` and removes the sidebar
+    entry and its main panel (switching back to the conversation if that panel
+    was active). Reopen it from **Settings → Auto update** with "Show the quick
+    window in the sidebar".
+- **Settings entry**: **Settings → Auto update** (order 45) contains the same
+  quick panel, the sidebar switch, the full settings form and the update
+  history, so the plugin detail page is no longer the only place to configure it.
+- On read-only deployments or when the settings service is unavailable the
+  buttons are disabled with an explanation; a failed write shows the host's full
+  `code + message`.
+
 ## Update history
 
 The second section at the bottom of the detail page lists what the automatic
@@ -215,6 +252,11 @@ The list lives in `~/.dsh/plugin-auto-update-history.json`, capped at 200 record
 `GET /dsh-plugin-auto-update/history` and clears it with `DELETE` on the same
 path; a deployment without a web server says the route is unavailable while the
 log still records every cycle.
+
+The quick panels read their status from `GET /dsh-plugin-auto-update/status`
+(add `?force=1` to bypass the 60-second cache). It answers
+`{ ok, checkedAt, updates: [{ name, installed, latest }], errors: [{ name, reason }], candidates, current, busy, enabled, dryRun }`
+and never installs or removes anything.
 
 ## Language
 
@@ -251,6 +293,7 @@ editing the patch file needs a restart (panel edits apply immediately).
 node test/index.test.mjs    # host: checks, update cycle, history, session guard, force stop and rollback
 node test/client.test.mjs   # renderer: slots, remote envelopes, listBundles one-arg call, block reasons, history
 node test/history-route.test.mjs
+node test/status-route.test.mjs # quick-panel status route: force, 405, empty answer, 500
 node test/schedule.test.mjs # crontab parsing and schedule planning
 node test/hmr.test.mjs      # HMR transaction context and runExclusive serialization
 node test/apply.test.mjs    # host apply wiring: manual check / no manager-change trigger / schedule inside HMR / startup recovery

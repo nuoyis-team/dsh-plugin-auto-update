@@ -125,7 +125,17 @@ async function mount(options = {}) {
     },
     on: events.on,
     off: events.off,
-    inject() {},
+    inject(names, callback) {
+      if (Array.isArray(names) && names.includes("webServer") && options.webServer !== undefined && typeof callback === "function") {
+        callback({
+          webServer: options.webServer,
+          effect(factory) {
+            const dispose = factory()
+            if (typeof dispose === "function") cleanups.push(dispose)
+          },
+        })
+      }
+    },
     effect(factory) {
       const dispose = factory()
       if (typeof dispose === "function") cleanups.push(dispose)
@@ -171,6 +181,46 @@ test("the config schema declares the crontab and interval fields as volatile", (
   assert.equal(Config.shape.intervalHours.isVolatile, true)
   assert.equal(Config.shape.enabled.kind, "boolean")
   assert.equal(Config.shape.enabled.defaultValue, true)
+  assert.equal(Config.shape.showSidebar.kind, "boolean")
+  assert.equal(Config.shape.showSidebar.defaultValue, true)
+  assert.equal(Config.shape.showSidebar.isVolatile, true)
+})
+
+test("mount registers the history and quick-status routes when a web server exists", async () => {
+  const routes = []
+  const world = await mount({
+    hmr: fakeHmr(),
+    webServer: {
+      register: (route) => {
+        routes.push(route)
+        return () => {}
+      },
+    },
+  })
+  try {
+    assert.deepEqual(routes.map((route) => route.path), [
+      "/dsh-plugin-auto-update/history",
+      "/dsh-plugin-auto-update/status",
+    ])
+    for (const route of routes) {
+      assert.equal(route.kind, "exact")
+      assert.equal(typeof route.handler, "function")
+    }
+    // A GET through the registered status handler answers a JSON document.
+    let body = ""
+    const headers = {}
+    await routes[1].handler({ method: "GET", url: "/dsh-plugin-auto-update/status" }, {
+      setHeader: (name, value) => { headers[name] = value },
+      set statusCode(_value) {},
+      end: (chunk) => { body = chunk },
+    })
+    const parsed = JSON.parse(body)
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.checkedAt.length > 0, true)
+    assert.equal(headers["content-type"], "application/json; charset=utf-8")
+  } finally {
+    world.dispose()
+  }
 })
 
 test("a settings write inside an HMR transaction starts one manual cycle that really updates", async () => {

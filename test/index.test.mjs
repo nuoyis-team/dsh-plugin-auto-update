@@ -774,3 +774,104 @@ test("an operation-error with a huge pnpm log keeps the actionable EPERM in the 
   assert.match(record.reason, /EPERM: operation not permitted/)
   assert.doesNotMatch(record.reason, /Progress:/)
 })
+
+test("checkUpdates lists available updates, current versions and registry errors without installing", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-auto-update-check-"))
+  const calls = []
+  const lookups = []
+  const bundles = [
+    { name: "old", version: "1.0.0", availability: "profile", installed: true, source: "^1.0.0" },
+    { name: "fresh", version: "2.0.0", availability: "profile", installed: true, source: "^2.0.0" },
+    { name: "broken", version: "1.0.0", availability: "profile", installed: true, source: "^1.0.0" },
+    { name: "local", version: "1.0.0", availability: "profile", installed: true, source: "link:../local" },
+  ]
+  const updater = createUpdater({
+    readSettings: () => resolveSettings({
+      enabled: false,
+      packages: ["*"],
+      logPath: join(directory, "log.jsonl"),
+      historyPath: join(directory, "history.json"),
+    }),
+    logPath: join(directory, "log.jsonl"),
+    manager: () => ({
+      async listBundles() { return bundles },
+      async removeBundle(name) { calls.push(["remove", name]); return { application: "applied", changed: true } },
+      async installBundle(spec) { calls.push(["install", spec]); return { application: "applied", changed: true } },
+    }),
+    fetchImpl: async (url) => {
+      lookups.push(url)
+      if (url.includes("/old/latest")) return { ok: true, json: async () => ({ version: "1.2.0" }) }
+      if (url.includes("/fresh/latest")) return { ok: true, json: async () => ({ version: "2.0.0" }) }
+      if (url.includes("/broken/latest")) return { ok: false, status: 503 }
+      return { ok: true, json: async () => ({ version: "1.0.0" }) }
+    },
+    checkCacheMs: 60_000,
+  })
+  const status = await updater.checkUpdates()
+  assert.deepEqual(status.updates, [{ name: "old", installed: "1.0.0", latest: "1.2.0" }])
+  assert.equal(status.current, 1)
+  assert.equal(status.candidates, 3)
+  assert.equal(status.errors.length, 1)
+  assert.equal(status.errors[0].name, "broken")
+  assert.match(status.errors[0].reason, /503/)
+  assert.equal(status.enabled, false)
+  assert.equal(status.busy, false)
+  assert.equal(lookups.length, 3)
+  // A second quick read is served from the host cache; force asks the registry again.
+  const cached = await updater.checkUpdates()
+  assert.equal(cached.updates[0].name, "old")
+  assert.equal(lookups.length, 3)
+  await updater.checkUpdates({ force: true })
+  assert.equal(lookups.length, 6)
+  // Checking for updates never installs or removes anything.
+  assert.deepEqual(calls, [])
+})
+
+test("checkUpdates reports busy during a cycle and reflects the updated version afterwards", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "dsh-auto-update-busy-"))
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let version = "1.0.0"
+  let listCalls = 0
+  const updater = createUpdater({
+    readSettings: () => resolveSettings({
+      enabled: true,
+      packages: ["*"],
+      logPath: join(directory, "log.jsonl"),
+      historyPath: join(directory, "history.json"),
+    }),
+    logPath: join(directory, "log.jsonl"),
+    manager: () => ({
+      async listBundles() {
+        listCalls += 1
+        if (listCalls === 1) await gate
+        return [{ name: "plug", version, availability: "profile", installed: true, source: "^1.0.0" }]
+      },
+      async removeBundle() { return { application: "applied", changed: true } },
+      async installBundle(spec) {
+        version = spec.slice(spec.lastIndexOf("@") + 1)
+        return { application: "applied", changed: true }
+      },
+    }),
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: "1.2.0" }) }),
+  })
+  const running = updater.runOnce()
+  // Wait until runOnce has entered listBundles and is waiting on the gate.
+  while (listCalls === 0) await new Promise((resolve) => setTimeout(resolve, 5))
+  const busy = await updater.checkUpdates()
+  assert.equal(busy.busy, true)
+  assert.equal(listCalls, 1)
+  release()
+  const result = await running
+  assert.equal(result.updated, 1)
+  const after = await updater.checkUpdates()
+  assert.equal(after.busy, false)
+  assert.deepEqual(after.updates, [])
+  assert.equal(after.current, 1)
+})
+
+test("showSidebar defaults on and survives resolveSettings", () => {
+  assert.equal(resolveSettings({}).showSidebar, true)
+  assert.equal(resolveSettings({ showSidebar: false }).showSidebar, false)
+  assert.equal(resolveSettings({ showSidebar: "no" }).showSidebar, true)
+})
