@@ -870,8 +870,3 @@ test("checkUpdates reports busy during a cycle and reflects the updated version 
   assert.equal(after.current, 1)
 })
 
-test("showSidebar defaults on and survives resolveSettings", () => {
-  assert.equal(resolveSettings({}).showSidebar, true)
-  assert.equal(resolveSettings({ showSidebar: false }).showSidebar, false)
-  assert.equal(resolveSettings({ showSidebar: "no" }).showSidebar, true)
-})

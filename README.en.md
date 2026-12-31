@@ -84,7 +84,7 @@ Plugins → Install → paste the package name:
   timer and the panel's **Check now** are now the only entry points; installs,
   removals and updates done elsewhere belong to whoever made them. The
   `plugin-manager/changed` listener is gone entirely.
-- **Sidebar quick window + settings page + Update now (0.3.0)**: a new
+- **Sidebar quick window + settings page + Update now (0.3.1)**: a new
   "Auto update" entry in the left sidebar (order 25, with a badge counting
   available updates) opens a quick panel; **Settings → Auto update** shows the
   same quick panel on top of the full settings form and update history. The
@@ -94,10 +94,10 @@ Plugins → Install → paste the package name:
   (`GET /dsh-plugin-auto-update/status?force=1`). The new host route
   `GET /dsh-plugin-auto-update/status` only queries the npm registry and never
   installs; it caches for 60 seconds unless `?force=1`, and reports `busy` while
-  a cycle runs. **Hide from sidebar** writes `showSidebar:false` and removes the
-  sidebar entry (leaving our main panel first if it was active); the settings
-  page's "Show the quick window in the sidebar" switch turns it back on
-  (`showSidebar` is a volatile boolean, default `true`).
+  a cycle runs. **Close sidebar** only closes the open quick panel and returns
+  to the conversation (`layout.selectPanel(null)`); the sidebar entry icon stays
+  in place and clicking it again reopens the panel, with no trip through
+  Settings. The settings page has no sidebar hide/reopen switch anymore.
 - **Crash-safe update recovery**: `removeBundle` first deselects the bundle and
   then runs `pnpm remove`; `installBundle` runs `pnpm add` before selecting the
   bundle again. If the process is closed, crashes or is killed between those
@@ -216,13 +216,13 @@ Edits apply immediately; no restart.
     (even with the scheduled switch off), disables the button while updating,
     polls the status route and refreshes the list and history when the cycle ends.
   - **Recheck** bypasses the host's 60-second cache and asks the registry again.
-  - **Hide from sidebar** writes `showSidebar:false` and removes the sidebar
-    entry and its main panel (switching back to the conversation if that panel
-    was active). Reopen it from **Settings → Auto update** with "Show the quick
-    window in the sidebar".
+  - **Close sidebar** closes only the open quick panel and switches back to the
+    conversation (`layout.selectPanel(null)`); the "Auto update" sidebar entry
+    stays in place and clicking it again reopens the panel, with no need to open
+    Settings.
 - **Settings entry**: **Settings → Auto update** (order 45) contains the same
-  quick panel, the sidebar switch, the full settings form and the update
-  history, so the plugin detail page is no longer the only place to configure it.
+  quick panel, the full settings form and the update history, so the plugin
+  detail page is no longer the only place to configure it.
 - On read-only deployments or when the settings service is unavailable the
   buttons are disabled with an explanation; a failed write shows the host's full
   `code + message`.

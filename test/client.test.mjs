@@ -122,36 +122,19 @@ test("plugin detail sections, sidebar quick panel and settings section register"
   for (const entry of registered) assert.equal(typeof entry.component, "function")
 })
 
-test("showSidebar false keeps the sidebar row and main panel unregistered until the setting turns back on", () => {
-  let snapshot = { status: "ready", writable: true, value: { enabled: true, showSidebar: false } }
-  const listeners = new Set()
-  const form = {
-    getSnapshot: () => snapshot,
-    subscribe: (listener) => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-    set: async () => true,
-    dispose: async () => {},
-  }
-  const { registered } = load({ form })
-  assert.deepEqual(
-    registered.map((entry) => entry.options.name),
-    ["plugins.detail.section", "plugins.detail.section", "settings.section", "settings.section.icon"],
-  )
-  snapshot = { ...snapshot, value: { ...snapshot.value, showSidebar: true } }
-  for (const listener of [...listeners]) listener()
-  assert.deepEqual(
-    registered.map((entry) => entry.options.name),
-    ["plugins.detail.section", "plugins.detail.section", "settings.section", "settings.section.icon", "main", "sidebar.panellist"],
-  )
-  const firstMain = registered.find((entry) => entry.options.name === "main")
-  const firstRow = registered.find((entry) => entry.options.name === "sidebar.panellist")
-  snapshot = { ...snapshot, value: { ...snapshot.value, showSidebar: false } }
-  for (const listener of [...listeners]) listener()
-  assert.equal(firstMain.disposed, true)
-  assert.equal(firstRow.disposed, true)
-  assert.equal(registered.filter((entry) => entry.options.name === "main" && entry.disposed === false).length, 0)
+test("the sidebar entry stays registered; closing the panel is a layout action, not a setting", () => {
+  const { registered } = load()
+  const main = registered.find((entry) => entry.options.name === "main")
+  const row = registered.find((entry) => entry.options.name === "sidebar.panellist")
+  const panel = main.component({})
+  // Closing is handled by the layout service only; no settings field gates the entry.
+  assert.ok(SOURCE.includes('onClick: closeSidebar'))
+  assert.ok(SOURCE.includes('current.selectPanel(null)'))
+  assert.ok(!SOURCE.includes('showSidebar'))
+  assert.ok(!SOURCE.includes('data-auto-update-show-sidebar'))
+  assert.equal(typeof panel, "object")
+  assert.equal(row.options.id, "auto-update")
+  assert.equal(row.options.order, 25)
 })
 
 test("loading twice does not throw on a missing document body", () => {
@@ -536,7 +519,7 @@ test("the status reader parses updates and errors and sends force only when aske
   )
 })
 
-test("the sidebar quick panel and settings section offer update now, hide and reopen", () => {
+test("the sidebar quick panel and settings section offer update now and close without settings", () => {
   for (const needle of [
     'ctx.slots.inject("sidebar.panellist"',
     'name: "main", key: PANEL_ID',
@@ -545,22 +528,26 @@ test("the sidebar quick panel and settings section offer update now, hide and re
     '"data-auto-update-update-now": true',
     '"data-auto-update-recheck": true',
     '"data-auto-update-close-sidebar": true',
-    '"data-auto-update-show-sidebar": true',
-    'persistField(form, ctx.remote, mirror, NAMESPACE, "showSidebar", visible',
+    'onClick: closeSidebar',
+    'current.selectPanel(null)',
+    'label: () => t("navTitle")',
     "runUpdateNow",
     "quickStore.markUpdating()",
-    "snapshot?.value?.showSidebar !== false",
-    "applySidebarVisibility(visible)",
   ]) assert.ok(SOURCE.includes(needle), `client source should contain ${needle}`)
+  for (const forbidden of ["showSidebar", "sidebarToggle", "sidebarHidden", "moreInSettings", "open settings", "打开设置"]) {
+    assert.ok(!SOURCE.includes(forbidden), `client source should not mention ${forbidden}`)
+  }
   const { zh, en } = extractDicts()
   for (const key of [
     "navTitle", "quickIntro", "quickTitle", "checkingUpdates", "updatesFound", "upToDate",
     "updatesFailed", "checkedAt", "someErrors", "updateNow", "updatingNow", "recheck",
-    "closeSidebar", "closeSidebarHint", "sidebarToggle", "sidebarHidden", "moreInSettings", "sidebarEntryTitle",
+    "closeSidebar", "closeSidebarHint", "sidebarEntryTitle",
   ]) {
     assert.equal(typeof zh[key], "string", `zh dictionary has ${key}`)
     assert.equal(typeof en[key], "string", `en dictionary has ${key}`)
   }
+  assert.match(zh.closeSidebarHint, /返回会话/)
+  assert.doesNotMatch(zh.closeSidebarHint, /设置/)
 })
 
 test("routeUrls resolves the status route and its query against the page base and origin", () => {

@@ -181,9 +181,7 @@ test("the config schema declares the crontab and interval fields as volatile", (
   assert.equal(Config.shape.intervalHours.isVolatile, true)
   assert.equal(Config.shape.enabled.kind, "boolean")
   assert.equal(Config.shape.enabled.defaultValue, true)
-  assert.equal(Config.shape.showSidebar.kind, "boolean")
-  assert.equal(Config.shape.showSidebar.defaultValue, true)
-  assert.equal(Config.shape.showSidebar.isVolatile, true)
+  assert.equal(Config.shape.showSidebar, undefined)
 })
 
 test("mount registers the history and quick-status routes when a web server exists", async () => {
