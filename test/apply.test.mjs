@@ -462,6 +462,7 @@ test("mount schedules a one-shot crash recovery after startup when the profile d
     // The recovery timer is 1.2s after mount; the timed cycle is 60 minutes away.
     assert.equal(await waitFor(() => world.calls.some((call) => call[0] === "setBundleEnabled" && call[1] === "plug" && call[2] === true), 3000), true)
     assert.equal(await readJournal(journalPathFor(profileDir)), null, "journal cleared after the startup recovery")
+    assert.equal(await waitFor(async () => (await logEntries(world.logPath)).some((entry) => entry.kind === "recovery"), 1000), true)
     const recovery = (await logEntries(world.logPath)).find((entry) => entry.kind === "recovery")
     assert.equal(recovery.action, "repair-selection")
     assert.equal(recovery.ok, true)

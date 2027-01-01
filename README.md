@@ -1,5 +1,7 @@
 # dsh-plugin-auto-update
 
+> **0.5.1（2027-01-01）修复**：强制停用会先把 `disabled: true` 写入 profile `cordis.patch.yml`，DSH 重载若返回 `overridden` 旧逻辑会跳过重开，导致下次重启后插件被停用。现改为：只停用并记录原本启用的行（写入 journal），任何失败/恢复路径都强制 `setPluginEnabled(id, true)` 清除持久覆盖并校验运行时已启用，且不会重新启用用户原本禁用的行。详见下方「0.5.1」条目与 `lib/plan.js` 注释。
+
 给 DSH 插件做**按包白名单的自动更新**：在插件页打开开关、勾选允许自动升级的插件即可。
 
 [![npm](https://img.shields.io/npm/v/@chendaleiq%2Fdsh-plugin-auto-update)](https://www.npmjs.com/package/@chendaleiq/dsh-plugin-auto-update)

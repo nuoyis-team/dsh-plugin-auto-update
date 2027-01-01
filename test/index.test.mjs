@@ -481,7 +481,12 @@ async function forceHarness(options = {}) {
   const settings = resolveSettings({ enabled: true, packages: ["*"], dryRun: false, logPath, historyPath })
   const calls = []
   let generation = 0
-  let rows = [{ entryId: `row-${++generation}`, rowId: "plug-row", moduleName: "plug-module", enabled: true, readOnlyReason: undefined }]
+  let rows = [
+    { entryId: `row-${++generation}`, rowId: "plug-row", moduleName: "plug-module", enabled: true, readOnlyReason: undefined },
+    ...(options.disabledSibling === true
+      ? [{ entryId: "row-sibling", rowId: "plug-sibling", moduleName: "plug-extra", enabled: false, readOnlyReason: undefined, disabledOverride: true }]
+      : []),
+  ]
   let enabled = true
   let version = options.installed ?? "1.0.0"
   const conflict = (reason) => ({ application: "failed", changed: false, error: { code: reason } })
@@ -511,7 +516,12 @@ async function forceHarness(options = {}) {
       const target = spec.startsWith("plug@") ? spec.slice(5) : spec
       version = target
       enabled = installOptions?.enabled !== false
-      rows = [{ entryId: `row-${++generation}`, rowId: "plug-row", moduleName: "plug-module", enabled: false, readOnlyReason: undefined }]
+      rows = [
+        { entryId: `row-${++generation}`, rowId: "plug-row", moduleName: "plug-module", enabled: false, readOnlyReason: undefined },
+        ...(options.disabledSibling === true
+          ? [{ entryId: `row-sibling-${generation}`, rowId: "plug-sibling", moduleName: "plug-extra", enabled: false, readOnlyReason: undefined }]
+          : []),
+      ]
       return { application: "applied", changed: true, enabled, version }
     },
     async setPluginEnabled(entryId, next) {
@@ -521,6 +531,17 @@ async function forceHarness(options = {}) {
       if (row === undefined) return conflict("unknown-plugin")
       if (row.readOnlyReason !== undefined) return conflict(row.readOnlyReason)
       if (row.enabled === next && options.lieAboutEnable === true) return { application: "applied", changed: false }
+      // DSH persists `disabled: !enabled` before reloading. When reload reports
+      // "overridden", the live row stays enabled while the patch override is on disk.
+      if (options.overrideOnDisable === true && next === false) {
+        row.disabledOverride = true
+        return { application: "overridden", changed: false, enabled: row.enabled }
+      }
+      if (options.overrideOnDisable === true && next === true) {
+        row.disabledOverride = false
+        row.enabled = true
+        return { application: "applied", changed: false, enabled: true }
+      }
       row.enabled = next
       if (options.toggleAgentsOnDisable === true && next === false) agents = fakeAgents(["running"])
       return { application: "applied", changed: true, enabled: next }
@@ -544,7 +565,7 @@ async function forceHarness(options = {}) {
     fetchImpl,
     cooldownMs: 0,
   })
-  return { updater, calls, logPath, historyPath, settings }
+  return { updater, calls, logPath, historyPath, settings, rows: () => rows }
 }
 
 test("bundle-in-use is not forced while a session is still running", async () => {
@@ -616,6 +637,35 @@ test("a session that starts while the rows are being stopped cancels the update 
   assert.match(result.decisions[0].reason, /started while stopping/)
   assert.equal(calls.filter((call) => call[0] === "remove").length, 1)
   assert.equal(calls.at(-1)[2], true)
+})
+
+test("an overridden row switch is cleaned up even when runtime still reports the row enabled", async () => {
+  // Real incident 2027-01-01: setPluginEnabled(false) wrote disabled:true to
+  // profile cordis.patch.yml, reload answered "overridden" and left the live
+  // row enabled; the old re-enable skipped rows already reported enabled, so
+  // the override survived and disabled the plugin after the next restart.
+  const { updater, calls, rows } = await forceHarness({ overrideOnDisable: true })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 0)
+  assert.equal(result.decisions[0].action, "failed")
+  assert.match(result.decisions[0].reason, /overridden/)
+  const switches = calls.filter((call) => call[0] === "setPluginEnabled")
+  assert.deepEqual(switches, [
+    ["setPluginEnabled", "row-1", false],
+    ["setPluginEnabled", "row-1", true],
+  ])
+  assert.equal(rows().every((row) => row.disabledOverride !== true), true, "no persistent disabled override may remain")
+  assert.equal(rows().every((row) => row.enabled === true), true)
+})
+
+test("force-stop only re-enables rows that were enabled before the stop", async () => {
+  const { updater, calls, rows } = await forceHarness({ disabledSibling: true })
+  const result = await updater.runOnce()
+  assert.equal(result.updated, 1)
+  assert.equal(calls.some((call) => call[0] === "setPluginEnabled" && call[1] === "row-sibling"), false)
+  const sibling = rows().find((row) => row.moduleName === "plug-extra")
+  assert.equal(sibling.enabled, false, "a row the user had disabled stays disabled")
+  assert.equal(rows().find((row) => row.moduleName === "plug-module").enabled, true)
 })
 
 test("a manual check runs once while the schedule switch is off; schedule runs stay disabled", async () => {
