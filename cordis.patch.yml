@@ -17,6 +17,10 @@
         # At least one entry always stays; "settings" hides the sidebar icon
         # but keeps the "打开插件自动更新" button in Settings.
         entryLocation: both
+        # Restart DSH after updates that need a restart to apply. Manual
+        # updates restart right after the cycle; scheduled updates wait for
+        # an idle moment (no running sessions).
+        autoRestart: false
         trigger: 0
         # ["*"] = every registry-installed bundle; or name the packages.
         packages:

@@ -128,3 +128,32 @@ test("a skipped reason such as no-plugin-manager is preserved", async () => {
   assert.equal(answer.status, 200)
   assert.equal(JSON.parse(answer.body).skipped, "no-plugin-manager")
 })
+
+test("pending restart state is included when the host provides it", async () => {
+  const pending = { mode: "auto", plugins: ["plug"], waiting: true }
+  let current = pending
+  const handler = createStatusRoute({
+    readStatus: async () => ({ checkedAt: "2026-12-31T10:00:00.000Z", updates: [], errors: [] }),
+    restartState: () => current,
+  })
+  const answer = () => {
+    const out = { status: undefined, body: "", headers: {} }
+    return {
+      out,
+      req: { method: "GET", url: "/dsh-plugin-auto-update/status" },
+      res: {
+        setHeader: (name, value) => { out.headers[name] = value },
+        set statusCode(value) { out.status = value },
+        get statusCode() { return out.status },
+        end: (body) => { out.body = body },
+      },
+    }
+  }
+  const first = answer()
+  await handler(first.req, first.res)
+  assert.deepEqual(JSON.parse(first.out.body).restart, pending)
+  current = null
+  const second = answer()
+  await handler(second.req, second.res)
+  assert.equal(JSON.parse(second.out.body).restart, null)
+})

@@ -878,3 +878,10 @@ test("entryLocation defaults to both and rejects unknown stored values", () => {
   assert.equal(resolveSettings({ entryLocation: "elsewhere" }).entryLocation, "both")
   assert.equal(resolveSettings({ entryLocation: 1 }).entryLocation, "both")
 })
+
+test("autoRestart defaults off and only accepts booleans", () => {
+  assert.equal(resolveSettings({}).autoRestart, false)
+  assert.equal(resolveSettings({ autoRestart: true }).autoRestart, true)
+  assert.equal(resolveSettings({ autoRestart: false }).autoRestart, false)
+  assert.equal(resolveSettings({ autoRestart: "yes" }).autoRestart, false)
+})

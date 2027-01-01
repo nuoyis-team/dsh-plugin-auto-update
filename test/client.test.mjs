@@ -541,6 +541,7 @@ test("the status reader parses updates and errors and sends force only when aske
         busy: true,
         enabled: true,
         dryRun: false,
+        restart: { mode: "auto", plugins: ["a"], waiting: true },
       }),
     }
   }
@@ -551,9 +552,17 @@ test("the status reader parses updates and errors and sends force only when aske
   assert.equal(forced.busy, true)
   assert.equal(forced.enabled, true)
   assert.equal(forced.candidates, 3)
+  assert.equal(forced.restart.mode, "auto")
+  assert.deepEqual(Array.from(forced.restart.plugins), ["a"])
+  assert.equal(forced.restart.waiting, true)
   const plain = await module.internals.readRemoteStatus({ fetchImpl, base: "http://127.0.0.1:60098/" })
   assert.equal(seen[1], "http://127.0.0.1:60098/dsh-plugin-auto-update/status")
   assert.equal(plain.busy, true)
+  const noRestart = await module.internals.readRemoteStatus({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true, checkedAt: "", updates: [], errors: [] }) }),
+    base: "http://127.0.0.1:60098/",
+  })
+  assert.equal(noRestart.restart, null)
   await assert.rejects(
     module.internals.readRemoteStatus({ fetchImpl: async () => ({ ok: true, json: async () => ({ ok: false, error: "registry unavailable" }) }), base: "http://h/" }),
     /registry unavailable/,
@@ -571,6 +580,11 @@ test("the sidebar panel and settings section share the same content except the e
     '"data-auto-update-recheck": true',
     '"data-auto-update-entry-close": true',
     '"data-auto-update-entry-open": true',
+    '"data-auto-update-auto-restart": true',
+    '"data-auto-update-auto-restart-row": true',
+    '"data-auto-update-restart-pending": state.restart.mode',
+    'persistField(form, ctx.remote, mirror, NAMESPACE, "autoRestart", next',
+    "quickStore.load(true).catch(() => {})",
     'onClick: closeSidebar',
     'current.selectPanel(null)',
     'label: () => t("navTitle")',
@@ -590,6 +604,7 @@ test("the sidebar panel and settings section share the same content except the e
   ]) assert.ok(SOURCE.includes(needle), `client source should contain ${needle}`)
   assert.equal(SOURCE.split("jsx(AutoUpdateSection, { alwaysShow: true })").length - 1, 2, "both windows render the full settings form")
   assert.equal(SOURCE.split("jsx(AutoUpdateHistorySection, { alwaysShow: true })").length - 1, 2, "both windows render the update history")
+  assert.equal(SOURCE.split("quickStore.load(true)").length - 1 >= 2, true, "opening the panel and Recheck both force a fresh status read")
   for (const forbidden of ["showSidebar", "sidebarToggle", "sidebarHidden", "moreInSettings", "open settings"]) {
     assert.ok(!SOURCE.includes(forbidden), `client source should not mention ${forbidden}`)
   }
@@ -598,6 +613,7 @@ test("the sidebar panel and settings section share the same content except the e
     "navTitle", "quickIntro", "quickTitle", "checkingUpdates", "updatesFound", "upToDate",
     "updatesFailed", "checkedAt", "someErrors", "updateNow", "updatingNow", "recheck",
     "closeSidebar", "closeSidebarHint", "sidebarEntryTitle",
+    "autoRestart", "autoRestartHint", "restartPendingAuto", "restartPendingManual",
     "entryTitle", "entryDesc", "entryLocation", "entryLocationHint", "entryBoth", "entrySidebarOnly",
     "entrySettingsOnly", "entryVisible", "entryHidden", "entryReadOnly", "entrySaving", "entryFailed",
     "entryReset", "entryOpen", "entryExpand", "entryCollapse",
@@ -613,6 +629,10 @@ test("the sidebar panel and settings section share the same content except the e
   assert.equal(zh.entryLocationHint, "至少保留一处入口，避免面板变得无法打开。")
   assert.equal(zh.entryReset, "恢复默认")
   assert.equal(zh.entryOpen, "打开插件自动更新")
+  assert.equal(zh.autoRestart, "更新后自动重启")
+  assert.match(zh.autoRestartHint, /手动更新完成后立即重启/)
+  assert.match(zh.autoRestartHint, /定时更新等到没有运行中的会话/)
+  assert.match(zh.autoRestartHint, /仅当更新需要重启生效时/)
 })
 
 test("routeUrls resolves the status route and its query against the page base and origin", () => {

@@ -84,7 +84,7 @@ Plugins → Install → paste the package name:
   timer and the panel's **Check now** are now the only entry points; installs,
   removals and updates done elsewhere belong to whoever made them. The
   `plugin-manager/changed` listener is gone entirely.
-- **Sidebar window + settings entry share the same content + Update now + entry placement (0.4.1)**:
+- **Sidebar window + settings entry share the same content + Update now + entry placement + auto restart (0.5.0)**:
   a new "Auto update" entry in the left sidebar (order 25, with a badge counting
   available updates) opens a main panel showing exactly the same full content as
   **Settings → Auto update**: entry placement card, quick update (Update
@@ -96,14 +96,19 @@ Plugins → Install → paste the package name:
   sidebar-only). The quick section reports "N update(s) available / all plugins
   are up to date / check failed", lists `old → new`, and offers **Update now**
   (writes `trigger` to run one manual cycle, even with the schedule switch off)
-  and **Recheck** (`GET /dsh-plugin-auto-update/status?force=1`). The new host
+  and **Recheck** (`GET /dsh-plugin-auto-update/status?force=1`). Every time the
+  sidebar panel or the settings section is opened it forces a fresh check
+  (`quickStore.load(true)`), so plugins updated elsewhere no longer linger as
+  "update available" from an older cached list. The new host
   route `GET /dsh-plugin-auto-update/status` only queries the npm registry and
   never installs; it caches for 60 seconds unless `?force=1`, and reports `busy`
-  while a cycle runs. The MCP-Connector-style collapsible **Entry placement**
+  while a cycle runs, and carries the pending `restart` state. The
+  MCP-Connector-style collapsible **Entry placement**
   card (`entryLocation`) offers **Both** (default) / **Sidebar only** / **Settings
   only**, always keeping at least one entry, with a status line and **Reset**;
   settings-only hides the sidebar icon and reaches the panel via the settings
-  open button.
+  open button. A new **Restart automatically after updates** toggle
+  (`autoRestart`, default off) is described below.
 - **Crash-safe update recovery**: `removeBundle` first deselects the bundle and
   then runs `pnpm remove`; `installBundle` runs `pnpm add` before selecting the
   bundle again. If the process is closed, crashes or is killed between those
@@ -226,10 +231,42 @@ Edits apply immediately; no restart.
 - **Quick update** shows checking / N updates available / up to date / check
   failed, the last check time, the `old → new` list, and the number of failed
   registry lookups (hover for reasons).
+  - **Checks on open**: entering the sidebar main panel or Settings → Auto
+    update always calls `quickStore.load(true)` to bypass the host's 60-second
+    cache, so a plugin that was updated elsewhere is not still listed as
+    updatable. The sidebar icon's first load still uses the cached read.
   - **Update now** writes `trigger` so the host runs one manual cycle at once
     (even with the scheduled switch off), disables the button while updating,
     polls the status route and refreshes the list and history when the cycle ends.
   - **Recheck** bypasses the host's 60-second cache and asks the registry again.
+- **Restart automatically after updates** (checkbox, `autoRestart` default
+  `false`, identical in both windows):
+  - Restarts only when the finished cycle has at least one successful update
+    that needs a restart (`action:"updated"` with
+    `application:"restart-required"` or a `restartReason`). Hot-applied updates,
+    failures, dry runs and current packages never restart.
+  - **Manual updates** (Update now / Check now / `trigger`): restart 1.5 seconds
+    after the cycle finishes.
+  - **Scheduled updates**: wait for an idle moment — no session with
+    `status:"running"` and no update cycle in flight — checking every 10
+    seconds; when the session report is unknown (`agents` unavailable) it
+    conservatively never restarts. The status route returns
+    `restart: { mode, plugins, waiting }` and the quick card shows
+    "Waiting for an idle moment to restart (N plugin(s) need a restart)…" or
+    "Update finished; restarting automatically…".
+  - Turning the toggle off cancels a waiting scheduled restart; a manual update
+    that needs a restart supersedes a pending scheduled one. New log events:
+    `kind:"restart"` (`scheduled` / `waiting-idle` / `waiting-busy` /
+    `restarting` / `helper-started` / `cancelled` / `superseded` / `failed`).
+  - Implementation: the host writes `~/.dsh/plugin-auto-update-restart.json`
+    and spawns the detached `lib/relaunch-helper.cjs` (using Electron with
+    `ELECTRON_RUN_AS_NODE=1` on Desktop). Desktop mode stops the Electron main
+    process (the Host child stops itself gracefully on IPC disconnect), waits
+    for the old main/host to exit (20s, then force), and launches a fresh
+    `DeepSeek Harness.exe` with `ELECTRON_RUN_AS_NODE` removed. Plain `dsh web`
+    restarts its Host with the original CLI arguments. The helper logs to
+    `~/.dsh/plugin-auto-update-restart.log` and removes the config JSON once
+    read.
 - **Settings entry**: **Settings → Auto update** (order 45) contains the same
   entry card, quick update, full settings form and update history, so the plugin
   detail page is no longer the only place to configure it.
@@ -326,6 +363,7 @@ node test/schedule.test.mjs # crontab parsing and schedule planning
 node test/hmr.test.mjs      # HMR transaction context and runExclusive serialization
 node test/apply.test.mjs    # host apply wiring: manual check / no manager-change trigger / schedule inside HMR / startup recovery
 node test/journal.test.mjs   # crash-recovery journal: every interrupted state, reinstall, forced-stop rows, write-ahead
+node test/restart.test.mjs   # post-update auto restart: conditions, manual/idle scheduling, cancel/supersede, helper stop+launch
 ```
 
 

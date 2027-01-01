@@ -12,6 +12,7 @@ import {
   DEFAULTS,
   DEFAULT_ENTRY_LOCATION,
   ENTRY_LOCATIONS,
+  activeSessionReport,
   createUpdater,
   normalizeHistoryLimit,
   resolveSettings,
@@ -20,6 +21,7 @@ import { createHistoryRoute } from "./lib/history-route.js"
 import { createStatusRoute } from "./lib/status-route.js"
 import { runOutsideHmr } from "./lib/hmr.js"
 import { POLL_MS, planDelay } from "./lib/schedule.js"
+import { createRestartController, restartPlan, spawnRestartHelper } from "./lib/restart.js"
 
 export * from "./lib/plan.js"
 
@@ -43,6 +45,8 @@ export const Config = z.object({
     .union(ENTRY_LOCATIONS.map((location) => z.const(location)))
     .default(DEFAULT_ENTRY_LOCATION)
     .volatile(),
+  /** Restart DSH after an update that needs a restart (manual: at once; scheduled: when idle). */
+  autoRestart: z.boolean().default(false).volatile(),
   /** Bumped by the panel's check-now button; a write alone starts a cycle. */
   trigger: z.number().default(0).volatile(),
   packages: z.array(z.string()).default(["*"]).volatile(),
@@ -125,6 +129,13 @@ export function apply(ctx, rawConfig) {
       return undefined
     }
   })()
+  const agentsOf = () => {
+    try {
+      return ctx.get?.("agents")
+    } catch {
+      return undefined
+    }
+  }
   const updater = createUpdater({
     readSettings: settingsOf,
     logPath: settingsOf().logPath,
@@ -139,13 +150,17 @@ export function apply(ctx, rawConfig) {
     // `ctx.get` is the non-strict service lookup: `agents` is optional in
     // headless/test profiles, and a missing registry makes the updater fail
     // closed instead of force-stopping a plugin that a session may still use.
-    agents: () => {
-      try {
-        return ctx.get?.("agents")
-      } catch {
-        return undefined
-      }
-    },
+    agents: agentsOf,
+  })
+  // Restart after updates that need one: manual cycles restart right after the
+  // cycle finishes; scheduled cycles wait for an idle moment (no running
+  // sessions). Only decisions with application "restart-required" count.
+  const restartController = createRestartController({
+    log: (entry) => updater.log(entry),
+    readSettings: () => settingsOf(),
+    isBusy: () => updater.isRunning?.() === true,
+    sessionReport: () => activeSessionReport(agentsOf()),
+    restart: async () => spawnRestartHelper(restartPlan()),
   })
   // The page is ours; keep the settings service from generating one.
   ctx.inject(["settings"], (child) => {
@@ -173,6 +188,7 @@ export function apply(ctx, rawConfig) {
     // available; it only reads the registry and never installs anything.
     const statusHandler = createStatusRoute({
       readStatus: (options) => updater.checkUpdates(options),
+      restartState: () => restartController.pending(),
     })
     child.effect(() => child.webServer.register({
       kind: "exact",
@@ -233,10 +249,11 @@ export function apply(ctx, rawConfig) {
   }
   const runScheduledCycle = async () => {
     if (stopped) return
+    let result
     try {
       // The timer may have been created inside a root context; start the
       // manager work with HMR's transaction context cleared either way.
-      await runOutsideHmr(hmrOf(), () => updater.runOnce())
+      result = await runOutsideHmr(hmrOf(), () => updater.runOnce())
     } catch (error) {
       await updater.log({ kind: "cycle", error: String(error?.message ?? error) })
     }
@@ -244,6 +261,9 @@ export function apply(ctx, rawConfig) {
     lastCycleFinishedAt = Date.now()
     lastEnabled = settingsOf().enabled === true
     await resize(false)
+    if (!stopped && result !== undefined && Array.isArray(result?.decisions)) {
+      void restartController.request({ mode: "auto", decisions: result.decisions }).catch(() => {})
+    }
   }
   const fire = async () => {
     if (stopped) return
@@ -270,6 +290,7 @@ export function apply(ctx, rawConfig) {
     return () => {
       stopped = true
       clearTimeout(timer)
+      restartController.dispose()
     }
   }, "auto-update: schedule")
 
@@ -314,6 +335,9 @@ export function apply(ctx, rawConfig) {
         // being lost; a real run starts as soon as the busy one finishes.
         if (result?.skipped !== "busy" || stopped) {
           retries = 0
+          if (!stopped && result !== undefined && Array.isArray(result?.decisions)) {
+            void restartController.request({ mode: "manual", decisions: result.decisions }).catch(() => {})
+          }
           return
         }
         if (attempt >= MAX_MANUAL_RETRIES) return
@@ -342,6 +366,7 @@ export function apply(ctx, rawConfig) {
       // Any other setting may change when the next look is due (the switch,
       // the crontab, the interval or the first delay); re-plan instead of
       // changing the installed package just because a policy was edited.
+      void restartController.refresh().catch(() => {})
       void resize(false).catch(() => {})
     }
     const off = ctx.on?.("loader/volatile-update", listener)

@@ -184,6 +184,9 @@ test("the config schema declares the crontab and interval fields as volatile", (
   assert.equal(Config.shape.entryLocation.kind, "union")
   assert.equal(Config.shape.entryLocation.defaultValue, "both")
   assert.equal(Config.shape.entryLocation.isVolatile, true)
+  assert.equal(Config.shape.autoRestart.kind, "boolean")
+  assert.equal(Config.shape.autoRestart.defaultValue, false)
+  assert.equal(Config.shape.autoRestart.isVolatile, true)
   assert.equal(Config.shape.showSidebar, undefined)
 })
 
