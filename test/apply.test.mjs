@@ -205,6 +205,9 @@ test("mount registers the history and quick-status routes when a web server exis
     assert.deepEqual(routes.map((route) => route.path), [
       "/dsh-plugin-auto-update/history",
       "/dsh-plugin-auto-update/status",
+      "/dsh-plugin-auto-update/restarts",
+      "/dsh-plugin-auto-update/restart-test",
+      "/dsh-plugin-auto-update/logs",
     ])
     for (const route of routes) {
       assert.equal(route.kind, "exact")

@@ -584,6 +584,15 @@ test("the sidebar panel and settings section share the same content except the e
     '"data-auto-update-auto-restart-row": true',
     '"data-auto-update-restart-pending": state.restart.mode',
     'persistField(form, ctx.remote, mirror, NAMESPACE, "autoRestart", next',
+    '"data-plugin-auto-update-restarts": true',
+    '"data-auto-update-restart-record": record.mode',
+    '"data-plugin-auto-update-developer": true',
+    '"data-auto-update-restart-test": true',
+    '"data-auto-update-toggle-logs": logsOpen ? "open" : "closed"',
+    '"data-auto-update-live-log": true',
+    '"data-auto-update-log-entries": logEntries.length',
+    'setInterval(() => read(false), 2000)',
+    'triggerRestartTest()',
     "quickStore.load(true).catch(() => {})",
     'onClick: closeSidebar',
     'current.selectPanel(null)',
@@ -604,6 +613,8 @@ test("the sidebar panel and settings section share the same content except the e
   ]) assert.ok(SOURCE.includes(needle), `client source should contain ${needle}`)
   assert.equal(SOURCE.split("jsx(AutoUpdateSection, { alwaysShow: true })").length - 1, 2, "both windows render the full settings form")
   assert.equal(SOURCE.split("jsx(AutoUpdateHistorySection, { alwaysShow: true })").length - 1, 2, "both windows render the update history")
+  assert.equal(SOURCE.split("jsx(AutoUpdateRestartHistorySection, { alwaysShow: true })").length - 1, 2, "both windows render the restart history")
+  assert.equal(SOURCE.split("jsx(AutoUpdateDeveloperSection, { alwaysShow: true })").length - 1, 2, "both windows render the developer tools")
   assert.equal(SOURCE.split("quickStore.load(true)").length - 1 >= 2, true, "opening the panel and Recheck both force a fresh status read")
   for (const forbidden of ["showSidebar", "sidebarToggle", "sidebarHidden", "moreInSettings", "open settings"]) {
     assert.ok(!SOURCE.includes(forbidden), `client source should not mention ${forbidden}`)
@@ -617,6 +628,13 @@ test("the sidebar panel and settings section share the same content except the e
     "entryTitle", "entryDesc", "entryLocation", "entryLocationHint", "entryBoth", "entrySidebarOnly",
     "entrySettingsOnly", "entryVisible", "entryHidden", "entryReadOnly", "entrySaving", "entryFailed",
     "entryReset", "entryOpen", "entryExpand", "entryCollapse",
+    "restartHistoryTitle", "restartHistoryIntro", "restartHistoryEmpty", "restartHistoryRefresh",
+    "restartHistoryCount", "restartModeManual", "restartModeAuto", "restartModeTest",
+    "restartStatusStarted", "restartStatusFailed", "restartPluginsNone",
+    "developerTitle", "developerIntro", "restartTest", "restartTestConfirm", "restartTesting",
+    "restartTestResult", "restartTestFailed", "showLiveLogs", "hideLiveLogs",
+    "liveLogsIntro", "liveLogsLoading", "liveLogsEmpty", "liveLogsFailed", "liveLogsRefresh",
+    "liveLogsSourceUpdate", "liveLogsSourceHelper",
   ]) {
     assert.equal(typeof zh[key], "string", `zh dictionary has ${key}`)
     assert.equal(typeof en[key], "string", `en dictionary has ${key}`)
@@ -633,6 +651,51 @@ test("the sidebar panel and settings section share the same content except the e
   assert.match(zh.autoRestartHint, /手动更新完成后立即重启/)
   assert.match(zh.autoRestartHint, /定时更新等到没有运行中的会话/)
   assert.match(zh.autoRestartHint, /仅当更新需要重启生效时/)
+  assert.equal(zh.restartHistoryTitle, "重启记录")
+  assert.equal(zh.developerTitle, "开发者")
+  assert.equal(zh.restartTest, "重启测试")
+  assert.equal(zh.showLiveLogs, "实时执行日志")
+})
+
+test("restart timeline and live log readers parse host answers and developer trigger POSTs", async () => {
+  const { module } = load()
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push([String(url), init?.method])
+    if (String(url).includes("/restarts")) {
+      return { ok: true, json: async () => ({ ok: true, records: [
+        { at: "2027-01-01T21:19:46.063Z", mode: "auto", plugins: ["dsh-live-compact"], status: "started" },
+        { at: "2027-01-02T01:00:00.000Z", mode: "manual", plugins: ["a"], status: "started" },
+        { at: "bad", mode: "weird", plugins: [], status: "started" },
+      ], historyPath: "/tmp/restarts.json" }) }
+    }
+    if (String(url).includes("/restart-test")) {
+      return { ok: true, json: async () => ({ ok: true, result: { ok: true, helperPid: 7 } }) }
+    }
+    if (String(url).includes("/logs")) {
+      return { ok: true, json: async () => ({ ok: true, entries: [
+        { source: "update", at: "2027-01-01T00:00:00.000Z", text: "cycle" },
+        { source: "helper", at: "2027-01-01T00:00:01.000Z", text: "launched" },
+        { source: "other", at: "", text: "skip" },
+      ], files: { update: "/tmp/u.log" } }) }
+    }
+    throw new Error("unexpected url")
+  }
+  const restarts = await module.internals.readRemoteRestarts({ fetchImpl, base: "http://127.0.0.1:60098/" })
+  assert.equal(restarts.records.length, 2)
+  assert.equal(restarts.historyPath, "/tmp/restarts.json")
+  const rows = module.internals.restartRows(restarts.records, 10)
+  assert.equal(rows[0].mode, "manual")
+  assert.equal(rows[1].mode, "auto")
+  assert.equal(module.internals.restartModeLabelKey("manual"), "restartModeManual")
+  assert.equal(module.internals.restartModeLabelKey("test"), "restartModeTest")
+  const trigger = await module.internals.triggerRestartTest({ fetchImpl, base: "http://127.0.0.1:60098/" })
+  assert.equal(trigger.ok, true)
+  assert.equal(calls.find((call) => call[0].includes("/restart-test"))[1], "POST")
+  const logs = await module.internals.readRemoteLogs({ fetchImpl, base: "http://127.0.0.1:60098/", lines: 50 })
+  assert.equal(logs.entries.length, 2)
+  assert.equal(logs.entries[1].source, "helper")
+  assert.equal(calls.find((call) => call[0].includes("/logs"))[0], "http://127.0.0.1:60098/dsh-plugin-auto-update/logs?lines=50")
 })
 
 test("routeUrls resolves the status route and its query against the page base and origin", () => {

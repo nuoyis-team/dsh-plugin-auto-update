@@ -21,7 +21,16 @@ import { createHistoryRoute } from "./lib/history-route.js"
 import { createStatusRoute } from "./lib/status-route.js"
 import { runOutsideHmr } from "./lib/hmr.js"
 import { POLL_MS, planDelay } from "./lib/schedule.js"
-import { createRestartController, restartPlan, spawnRestartHelper } from "./lib/restart.js"
+import { DEFAULT_RESTART_LOG, createRestartController, restartPlan, spawnRestartHelper } from "./lib/restart.js"
+import {
+  DEFAULT_RESTART_HISTORY_PATH,
+  RESTART_HISTORY_LIMIT,
+  appendRestartRecord,
+  readRestartHistoryDocument,
+  syncRestartHistoryFromLog,
+} from "./lib/restart-history.js"
+import { readRuntimeLogs } from "./lib/runtime-log.js"
+import { createLogsRoute, createRestartTestRoute, createRestartsRoute } from "./lib/developer-routes.js"
 
 export * from "./lib/plan.js"
 
@@ -36,6 +45,12 @@ const NAMESPACE = "auto-update"
 const HISTORY_ROUTE = "/dsh-plugin-auto-update/history"
 /** Route the quick sidebar/settings panels read available updates from. */
 const STATUS_ROUTE = "/dsh-plugin-auto-update/status"
+/** Restart timeline shown by the panel. */
+const RESTARTS_ROUTE = "/dsh-plugin-auto-update/restarts"
+/** Developer button: restart DSH once without waiting for an update. */
+const RESTART_TEST_ROUTE = "/dsh-plugin-auto-update/restart-test"
+/** Developer live execution logs (tail of update + relaunch helper logs). */
+const LOGS_ROUTE = "/dsh-plugin-auto-update/logs"
 
 /** Settings the plugin page edits; every field is volatile, so edits apply live. */
 export const Config = z.object({
@@ -160,8 +175,35 @@ export function apply(ctx, rawConfig) {
     readSettings: () => settingsOf(),
     isBusy: () => updater.isRunning?.() === true,
     sessionReport: () => activeSessionReport(agentsOf()),
-    restart: async () => spawnRestartHelper(restartPlan()),
+    restart: async ({ mode, names }) => runRestart(mode, names),
   })
+  /** Start the relaunch helper and stamp the restart record before this process stops. */
+  async function runRestart(mode, names) {
+    const plan = restartPlan()
+    const result = spawnRestartHelper(plan)
+    const ok = result?.ok === true
+    await appendRestartRecord(DEFAULT_RESTART_HISTORY_PATH, {
+      at: new Date().toISOString(),
+      mode,
+      plugins: Array.isArray(names) ? names : [],
+      status: ok ? "started" : "failed",
+      ...(ok ? { helperPid: result.helperPid } : { error: String(result?.error ?? "restart failed") }),
+    }).catch(() => {})
+    return result
+  }
+  /** Developer "restart test": restart immediately without requiring an update. */
+  const runRestartTest = async () => {
+    await updater.log({ kind: "restart", action: "restarting", mode: "test", plugins: [] })
+    const result = await runRestart("test", [])
+    await updater.log({
+      kind: "restart",
+      action: result?.ok === true ? "helper-started" : "failed",
+      mode: "test",
+      plugins: [],
+      ...(result?.ok === true ? { helperPid: result.helperPid ?? null, restartLog: result.logPath } : { error: String(result?.error ?? "restart failed") }),
+    })
+    return result
+  }
   // The page is ours; keep the settings service from generating one.
   ctx.inject(["settings"], (child) => {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), "auto-update: settings presentation")
@@ -195,6 +237,43 @@ export function apply(ctx, rawConfig) {
       path: STATUS_ROUTE,
       handler: statusHandler,
     }), "auto-update: status route")
+    const restartsHandler = createRestartsRoute({
+      readRestarts: async () => {
+        await syncRestartHistoryFromLog({
+          logPath: settingsOf().logPath,
+          historyPath: DEFAULT_RESTART_HISTORY_PATH,
+        }).catch(() => {})
+        const document = await readRestartHistoryDocument(DEFAULT_RESTART_HISTORY_PATH)
+        return {
+          records: document.records,
+          historyPath: DEFAULT_RESTART_HISTORY_PATH,
+          limit: RESTART_HISTORY_LIMIT,
+        }
+      },
+    })
+    child.effect(() => child.webServer.register({
+      kind: "exact",
+      path: RESTARTS_ROUTE,
+      handler: restartsHandler,
+    }), "auto-update: restarts route")
+    const restartTestHandler = createRestartTestRoute({ restartTest: runRestartTest })
+    child.effect(() => child.webServer.register({
+      kind: "exact",
+      path: RESTART_TEST_ROUTE,
+      handler: restartTestHandler,
+    }), "auto-update: restart test route")
+    const logsHandler = createLogsRoute({
+      readLogs: ({ lines }) => readRuntimeLogs({
+        updateLogPath: settingsOf().logPath,
+        helperLogPath: DEFAULT_RESTART_LOG,
+        lines,
+      }),
+    })
+    child.effect(() => child.webServer.register({
+      kind: "exact",
+      path: LOGS_ROUTE,
+      handler: logsHandler,
+    }), "auto-update: logs route")
   })
 
   /**
@@ -377,5 +456,11 @@ export function apply(ctx, rawConfig) {
     }
   }, "auto-update: settings changes")
 
+  // Fold restarts recorded before the restart-history file existed (helper-started
+  // lines in the update log) into the new restart timeline.
+  void syncRestartHistoryFromLog({
+    logPath: settingsOf().logPath,
+    historyPath: DEFAULT_RESTART_HISTORY_PATH,
+  }).catch(() => {})
   void updater.log({ kind: "plugin-started", pid: process.pid, platform: process.platform }).catch(() => {})
 }

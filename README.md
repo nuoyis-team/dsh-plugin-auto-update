@@ -1,5 +1,11 @@
 # dsh-plugin-auto-update
 
+> **0.6.0（2027-01-02）新增**：
+> - **重启记录**：每次本插件发起重启（手动更新完成后、定时更新闲时、开发者重启测试）都会把时间、触发方式（手动更新后 / 闲时自动 / 开发者测试）、涉及插件和结果写入 `~/.dsh/plugin-auto-update-restarts.json`；侧栏面板与设置页新增「重启记录」时间线（最新在前，最多保留 200 条），并自动从旧更新日志导入已有的 `restart helper-started` 记录（例如 2027-01-01 的自动重启）。接口：`GET /dsh-plugin-auto-update/restarts`。
+> - **开发者区**：新增「开发者」区域，包含：
+>   - **重启测试**按钮：不依赖更新直接测试重启流程；需连续点击两次确认（5 秒内），触发后立即重启并记入重启记录（触发方式「开发者测试」）。接口：`POST /dsh-plugin-auto-update/restart-test`；日志记录 `kind:"restart", mode:"test"`。
+>   - **实时执行日志**：点击展开，每 2 秒自动轮询最新更新日志（JSON 摘要为一行可读文本）与重启 helper 日志，最新在前，支持「立即刷新」，显示最近 120 条。接口：`GET /dsh-plugin-auto-update/logs?lines=120`。
+
 > **0.5.1（2027-01-01）修复**：强制停用会先把 `disabled: true` 写入 profile `cordis.patch.yml`，DSH 重载若返回 `overridden` 旧逻辑会跳过重开，导致下次重启后插件被停用。现改为：只停用并记录原本启用的行（写入 journal），任何失败/恢复路径都强制 `setPluginEnabled(id, true)` 清除持久覆盖并校验运行时已启用，且不会重新启用用户原本禁用的行。详见下方「0.5.1」条目与 `lib/plan.js` 注释。
 
 给 DSH 插件做**按包白名单的自动更新**：在插件页打开开关、勾选允许自动升级的插件即可。
